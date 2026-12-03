@@ -55,13 +55,29 @@ jobs:
           trap 'kill "$worker" 2>/dev/null || true; cat /tmp/worker.log' EXIT
           for i in $(seq 1 60); do if [ -S "$SPCUDA_SOCKET" ]; then break; fi; sleep 1; done
           test -S "$SPCUDA_SOCKET"
+          /tmp/worker-venv/bin/python tests/worker_protocol.py
           /tmp/worker-venv/bin/python tests/compare_models.py /tmp/photos "$PWD/build/libspcuda_backend.so" --kill-worker "$worker"
       - name: Test installer and rollback on official package files
         run: sudo python3 tests/install_integration.py /tmp/photos "$PWD/build/libspcuda.so" "$PWD/build/libspcuda_backend.so"
+      - name: Build and exercise the deployment container
+        run: |
+          docker build -t spcuda-release-test backend
+          mkdir -p /tmp/spcuda-container
+          docker run -d --name spcuda-release-test --network none --security-opt no-new-privileges --cap-drop ALL --cap-add CHOWN -v /tmp/spcuda-container:/test spcuda-release-test --cpu-test --socket /test/worker.sock --gid "$(id -g)"
+          trap 'docker logs spcuda-release-test || true; docker rm -f spcuda-release-test || true' EXIT
+          export SPCUDA_SOCKET=/tmp/spcuda-container/worker.sock
+          for i in $(seq 1 60); do if [ -S "$SPCUDA_SOCKET" ]; then break; fi; sleep 1; done
+          test -S "$SPCUDA_SOCKET"
+          /tmp/worker-venv/bin/python tests/worker_protocol.py
+          # The production worker must reject missing GPU hardware instead of
+          # creating a socket backed by the CPU provider.
+          if docker run --rm --network none spcuda-release-test --check-only; then
+            echo "CUDA startup unexpectedly passed without GPU access" >&2; exit 1
+          fi
       - name: Package
         run: |
           mkdir -p dist/stage/docs dist/stage/backend
-          cp build/libspcuda.so build/libspcuda_backend.so install.py patch.py probe.py README.md LICENSE dist/stage/
+          cp build/libspcuda.so build/libspcuda_backend.so install.py patch.py probe.py README.md STATUS.md LICENSE dist/stage/
           cp docs/cuda-plugin.md dist/stage/docs/
           cp backend/{Dockerfile,requirements.txt,worker.py,ir_onnx.py,start-worker.sh} dist/stage/backend/
           tar -C dist/stage -czf dist/synology-photos-cuda-x86_64.tar.gz .
@@ -77,5 +93,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag="v0.2.0-alpha.${GITHUB_RUN_NUMBER}"
-          gh release create "$tag" --target "$GITHUB_SHA" --prerelease --title "Synology Photos CUDA $tag" --notes "Includes the native legacy inference plugin and NVIDIA CUDA worker. Official model numerical parity, dynamic shapes, asynchronous inference, disconnect recovery and installer rollback tested in CPU test mode. Hardware end-to-end testing pending." dist/synology-photos-cuda-x86_64.tar.gz dist/SHA256SUMS
+          tag="v0.3.0-alpha.${GITHUB_RUN_NUMBER}"
+          gh release create "$tag" --target "$GITHUB_SHA" --prerelease --title "Synology Photos CUDA $tag" --notes "Includes the native legacy inference plugin and NVIDIA CUDA worker. Official model numerical parity, dynamic shapes, external buffers, asynchronous inference, worker protocol, deployment container, disconnect recovery and interrupted installation recovery tested without physical GPU hardware. Hardware end-to-end testing pending." dist/synology-photos-cuda-x86_64.tar.gz dist/SHA256SUMS

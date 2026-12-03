@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Exercise installation and restoration without starting a real DSM service."""
+"""Exercise actual package file transactions with simulated DSM service control."""
 import argparse
 import os
 from pathlib import Path
@@ -11,50 +11,108 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import install
 
 
+def rejects(callback, error):
+    try:
+        callback()
+    except error:
+        return
+    raise AssertionError("expected " + error.__name__)
+
+
 def main():
     root, shim, plugin = map(lambda p: Path(p).resolve(), sys.argv[1:4])
-    lib = root / "usr/lib"
+    lib = (root / "usr/lib").resolve()
     originals = {p.name: p.read_bytes() for p in lib.iterdir()
                  if p.is_file() and not p.is_symlink()
-                 and (p.name.startswith("libsynophoto-plugin-model.so")
-                      or p.name.startswith("libsynophoto-plugin-platform.so")
-                      or p.name == "plugins.xml")}
+                 and p.name in install.ALLOWED}
     links = {p.name: os.readlink(p) for p in lib.iterdir()
-             if p.is_symlink() and (p.name.startswith("libsynophoto-plugin-model.so")
-                                    or p.name.startswith("libsynophoto-plugin-platform.so"))}
+             if p.is_symlink() and p.name in install.ALLOWED}
+    model = (lib / install.MODEL).resolve()
+    # Exercise preservation of ordinary Linux extended attributes.
+    os.setxattr(model, "user.spcuda_test", b"preserved")
+    metadata = {name: install.metadata(lib / name) for name in originals}
     args = argparse.Namespace(plugin=plugin, shim=shim, service_user=None)
+
+    def restored():
+        for name, data in originals.items():
+            assert (lib / name).read_bytes() == data
+            assert install.metadata(lib / name) == metadata[name]
+        for name, link in links.items():
+            assert os.readlink(lib / name) == link
+        for name in (install.LIBRARY, install.PLUGIN):
+            assert not (lib / name).exists()
+
     with tempfile.TemporaryDirectory() as temp:
         backup = Path(temp) / "backup"
         with patch.object(install, "preflight"), patch.object(install, "service") as service:
             install.install(args, root, lib, backup)
-            assert (lib / install.LIBRARY).is_file()
-            assert (lib / install.PLUGIN).is_file()
-            install.verify(lib, __import__("json").loads((backup / "manifest.json").read_text()), "installed")
+            manifest = install.load_manifest(lib, backup)
+            install.verify(lib, manifest, "installed")
+            assert os.getxattr(model, "user.spcuda_test") == b"preserved"
             install.uninstall(lib, backup)
             assert [c.args[0] for c in service.call_args_list] == ["stop", "start", "stop", "start"]
         assert not backup.exists()
-        for name, data in originals.items():
-            assert (lib / name).read_bytes() == data
-        for name, link in links.items():
-            assert os.readlink(lib / name) == link
-        for name in (install.LIBRARY, install.PLUGIN):
-            assert not (lib / name).exists()
+        restored()
+        print("PASS official package install, uninstall and metadata preservation")
+
         with patch.object(install, "preflight"), patch.object(install, "service") as service:
             service.side_effect = [None, RuntimeError("restart failed"), None, None]
-            try:
-                install.install(args, root, lib, backup)
-            except RuntimeError as exc:
-                assert str(exc) == "restart failed"
-            else:
-                raise AssertionError("expected installation failure")
+            rejects(lambda: install.install(args, root, lib, backup), RuntimeError)
         assert not backup.exists()
-        for name, data in originals.items():
-            assert (lib / name).read_bytes() == data
-        for name, link in links.items():
-            assert os.readlink(lib / name) == link
-        for name in (install.LIBRARY, install.PLUGIN):
-            assert not (lib / name).exists()
-    print("PASS official package install, uninstall and restart-failure rollback")
+        restored()
+        print("PASS restart-failure rollback")
+
+        def update_during_preflight(*args):
+            model.write_bytes(originals[model.name] + b"changed")
+        with patch.object(install, "preflight", side_effect=update_during_preflight), patch.object(install, "service") as service:
+            rejects(lambda: install.install(args, root, lib, backup), ValueError)
+            assert model.read_bytes() == originals[model.name] + b"changed"
+            assert not (lib / install.LIBRARY).exists()
+        model.write_bytes(originals[model.name])
+        assert not backup.exists()
+        restored()
+        print("PASS reject package changes between preflight and install")
+
+        # An interrupted process leaves a durable manifest and a mixture of
+        # original and installed files. Recovery must validate all files first.
+        snapshot = {}
+        changes = install.prepare(lib, plugin, shim, snapshot)
+        manifest = install.save_backup(lib, backup, snapshot, changes)
+        first = model
+        info = manifest[first.name]
+        install.atomic(first, changes[first], info["mode"], tuple(info["owner"]), info["attrs"])
+        install.verify(lib, manifest, "either")
+        rejects(lambda: install.verify(lib, manifest, "installed"), ValueError)
+        with patch.object(install, "service") as service:
+            install.uninstall(lib, backup, recover=True)
+            assert [c.args[0] for c in service.call_args_list] == ["stop", "start"]
+        assert not backup.exists()
+        restored()
+        print("PASS recover interrupted file transaction")
+
+        with patch.object(install, "preflight"), patch.object(install, "service"):
+            install.install(args, root, lib, backup)
+        manifest = install.load_manifest(lib, backup)
+        backed = backup / model.name
+        data = backed.read_bytes()
+        backed.write_bytes(data + b"corruption")
+        with patch.object(install, "service") as service:
+            rejects(lambda: install.uninstall(lib, backup, recover=True), ValueError)
+            service.assert_not_called()
+            install.verify(lib, manifest, "installed")
+        backed.write_bytes(data)
+        installed = model.read_bytes()
+        model.write_bytes(installed + b"external update")
+        with patch.object(install, "service") as service:
+            rejects(lambda: install.uninstall(lib, backup, recover=True), ValueError)
+            service.assert_not_called()
+            assert model.read_bytes() == installed + b"external update"
+        model.write_bytes(installed)
+        with patch.object(install, "service"):
+            install.uninstall(lib, backup, recover=True)
+        assert not backup.exists()
+        restored()
+        print("PASS reject corrupted backups and externally changed files")
 
 
 if __name__ == "__main__":

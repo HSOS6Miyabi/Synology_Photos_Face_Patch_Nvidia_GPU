@@ -7,13 +7,13 @@ The target Photos 1.9.1-10928 package (DSM 7.2 or newer, x86-64) contains the cu
 1. The ELF adapter selects the original OpenVINO network family and redirects LoadNetwork to CUDA. The original CPU plugin stays registered.
 2. The compatibility plugin serializes the network after Photos reshapes it, preserving input and output names and sizes.
 3. The local inference worker converts the static IR graph to ONNX, including group convolution, PReLU, pooling, reshape, transpose, splits, concatenation, matrix multiplication and reductions. FP16 weights and computation are promoted to FP32.
-4. ONNX Runtime executes the model with CUDAExecutionProvider; a profiling check confirms the neural-network compute operators execute on CUDA. Tensor data travels through a private Unix socket.
+4. ONNX Runtime executes the model with CUDAExecutionProvider; a profiling check confirms the neural-network compute operators execute on CUDA. Tensor data travels through a private Unix socket with a versioned frame protocol, bounded tensor sizes and exact input/output descriptor validation. A content-addressed LRU session cache avoids repeated model compilation and retains no idle client connections.
 5. Unsupported networks or failed requests use the original CPU implementation and log the fallback.
 
 The inference container uses CUDA 12 and cuDNN 9. It requires a DSM-compatible NVIDIA driver and NVIDIA Container Toolkit. It contains no Synology binaries. GPU selection is configured when starting the worker.
 
 ## Verification
 
-The release binaries are built with GCC 12 and glibc 2.36. The CI release workflow extracts the official SPK temporarily, compiles the plugin against the bundled runtime, verifies ABI compatibility, tests the dispatch adapter, and compares the model outputs from both inference engines. The tests also exercise resized inputs, batched inputs, asynchronous requests, CPU recovery after a worker disconnect, and restoration of the actual package files during uninstall or a failed service restart. The models are not redistributed.
+The release binaries are built with GCC 12 and glibc 2.36. The CI release workflow extracts the official SPK temporarily, compiles the plugin against the bundled runtime, verifies ABI compatibility, tests the dispatch adapter, and compares the model outputs from both inference engines. The tests also exercise resized inputs, batched inputs, asynchronous requests, CPU recovery after a worker disconnect, caller-provided input/output buffers and layout conversion, malformed frames, concurrent clients, cache eviction, and restoration of actual package files after an interrupted installation. CI also builds the CUDA deployment image and runs its CPU mode. The models are not redistributed.
 
 Hardware testing requires a DSM-compatible NVIDIA driver and a GPU. The worker refuses to report CUDA readiness unless compute operators run on the CUDA provider. CPU-only integration tests do not qualify as hardware validation.

@@ -14,7 +14,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from install import registry
-from probe import API, Config, P, Z, models
+from probe import API, Config, P, Z, I, models
 
 
 class Dimensions(C.Structure):
@@ -27,6 +27,10 @@ class InputShape(C.Structure):
 
 class InputShapes(C.Structure):
     _fields_ = [("shapes", C.POINTER(InputShape)), ("shape_num", Z)]
+
+
+class TensorDesc(C.Structure):
+    _fields_ = [("layout", I), ("dims", Dimensions), ("precision", I)]
 
 
 def infer(api, core, path, device, seed, dimensions=None, async_mode=False, before_infer=None):
@@ -63,6 +67,60 @@ def infer(api, core, path, device, seed, dimensions=None, async_mode=False, befo
                 ptr, size = api.buffer(buf, request, name)
                 results[name] = np.frombuffer(C.string_at(ptr, size), dtype=np.float32).copy()
         return results
+
+
+def exercise_external_blobs(api, core, path):
+    # Reuse one request and alternate ordinary and NHWC input buffers.
+    api.bind("ie_blob_make_memory", [C.POINTER(TensorDesc), C.POINTER(P)])
+    api.bind("ie_infer_request_set_blob", [P, C.c_char_p, P])
+    api.bind("ie_blob_get_dims", [P, C.POINTER(Dimensions)])
+    api.bind("ie_blob_get_layout", [P, C.POINTER(I)])
+    api.bind("ie_blob_get_precision", [P, C.POINTER(I)])
+    api.bind("ie_blob_get_buffer", [P, C.POINTER(P)])
+    with ExitStack() as stack:
+        network = api.alloc(stack, "network", "core_read_network", core, str(path).encode(), b"")
+        inputs, outputs = api.names(network, "input"), api.names(network, "output")
+        for kind, names in (("input", inputs), ("output", outputs)):
+            for name in names:
+                api.call("network_set_" + kind + "_precision", network, name, 10)
+        executable = api.alloc(stack, "exec_network", "core_load_network", core, network, b"CUDA", C.byref(Config()))
+        request = api.alloc(stack, "infer_request", "exec_network_create_infer_request", executable)
+        descriptors = {}
+        for name in inputs + outputs:
+            blob = api.alloc(stack, "blob", "infer_request_get_blob", request, name)
+            desc = TensorDesc()
+            api.call("blob_get_dims", blob, C.byref(desc.dims))
+            layout, precision = I(), I()
+            api.call("blob_get_layout", blob, C.byref(layout))
+            api.call("blob_get_precision", blob, C.byref(precision))
+            desc.layout, desc.precision = layout.value, precision.value
+            descriptors[name] = desc
+        for name in outputs:
+            desc = descriptors[name]
+            blob = api.alloc(stack, "blob", "blob_make_memory", C.byref(desc))
+            api.call("infer_request_set_blob", request, name, blob)
+        for seed, layout in ((101, 1), (102, 2), (103, 1)):
+            expected = infer(api, core, path, "CPU", seed)
+            with ExitStack() as buffers:
+                rng = np.random.default_rng(seed)
+                for name in inputs:
+                    desc = descriptors[name]
+                    dims = tuple(desc.dims.dims[:desc.dims.ranks])
+                    desc.layout = layout
+                    blob = api.alloc(buffers, "blob", "blob_make_memory", C.byref(desc))
+                    values = rng.normal(0, 0.5, np.prod(dims)).astype(np.float32).reshape(dims)
+                    if layout == 2:
+                        values = np.ascontiguousarray(values.transpose(0, 2, 3, 1))
+                    pointer = P()
+                    api.call("blob_get_buffer", blob, C.byref(pointer))
+                    C.memmove(pointer, values.ctypes.data, values.nbytes)
+                    api.call("infer_request_set_blob", request, name, blob)
+                api.call("infer_request_infer", request)
+                for name in outputs:
+                    ptr, size = api.buffer(buffers, request, name)
+                    actual = np.frombuffer(C.string_at(ptr, size), dtype=np.float32)
+                    np.testing.assert_allclose(actual, expected[name], rtol=0.015, atol=0.003)
+    print("PASS caller-supplied buffers, NHWC conversion and request reuse", flush=True)
 
 
 def main():
@@ -110,6 +168,7 @@ def main():
         for model in models(root / "models"):
             api.infer(core, model, "CPU")
             api.infer(core, model, "CUDA")
+        exercise_external_blobs(api, core, next(p for p in models(root / "models") if p.name == "PNet.xml"))
         if args.kill_worker:
             model = next(p for p in models(root / "models") if p.name == "PNet.xml")
             expected = infer(api, core, model, "CPU", 47)

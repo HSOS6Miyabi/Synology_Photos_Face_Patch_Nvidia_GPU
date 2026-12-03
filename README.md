@@ -11,7 +11,7 @@ A native compatibility plugin and local CUDA inference service for Synology Phot
 
 ## Installation
 
-Download and extract the release in a directory accessible to the Photos service account, with all files owned by root. Identify the actual Photos worker account (commonly SynologyPhotos; inspect the service processes). Confirm Docker can use the GPU.
+Download and extract the release in a root-controlled directory. Uninstall any earlier patch using its original installer before installing this version. Identify the actual Photos worker account (commonly SynologyPhotos; inspect the service processes). Confirm Docker can use the GPU.
 
 ```sh
 sudo sh backend/start-worker.sh SynologyPhotos 0
@@ -20,9 +20,9 @@ sudo python3 install.py install --service-user SynologyPhotos
 sudo python3 install.py status
 ```
 
-The first command starts a local inference container with the specified GPU index. The second executes the original models on the CUDA worker under the service account and compares their outputs against the original FP32 CPU engine before any package files are modified. Installation backs up original libraries and registry, preserves symlinks and file permissions, and restarts Photos. No external server receives photos or model tensors. The container has no network access.
+The first command checks actual CUDA access and starts a local inference container with the specified GPU index. Optional third and fourth arguments configure the number of cached sessions (default 6) and the CUDA allocator memory limit per session in MiB (default 512). The allocator limit does not include all CUDA runtime allocations. For GPUs with limited VRAM, reduce the cache size. The second executes the original models on the CUDA worker under the service account and compares their outputs against the original FP32 CPU engine before any package files are modified. Installation backs up original libraries and registry, preserves symlinks and file permissions, and restarts Photos. No external server receives photos or model tensors. The container has no network access.
 
-Use `docker logs synophoto-cuda` and `nvidia-smi` to verify actual inference activity. If the worker cannot load a model, the adapter returns to the original CPU engine; if a request fails during inference, it retries via the CPU plugin. System logs identify CPU fallback. The service worker can be restarted without replacing the patched libraries.
+Use `docker logs synophoto-cuda` and `nvidia-smi` to verify actual inference activity. If the worker cannot load a model, the adapter returns to the original CPU engine; if a request fails during inference, it retries via the CPU plugin. System logs identify CPU fallback. The worker uses a persistent host socket directory and can be restarted without replacing the patched libraries. Model sessions are cached by content and connections are closed after each request. Unsupported buffer layouts or inference errors are handled by the original CPU engine.
 
 ## Uninstall
 
@@ -31,7 +31,7 @@ sudo python3 install.py uninstall
 sudo docker rm -f synophoto-cuda
 ```
 
-Uninstall before upgrading Photos. The installer verifies checksums and refuses to overwrite files that were modified by a package upgrade.
+Uninstall before upgrading Photos. The installer verifies checksums and refuses to overwrite files modified by a package upgrade. It stores originals under /var/lib/synophoto-cuda/backup. If installation or restoration was interrupted, run `sudo python3 install.py recover` to restore the originals after verifying all recorded checksums.
 
 ## Development
 
