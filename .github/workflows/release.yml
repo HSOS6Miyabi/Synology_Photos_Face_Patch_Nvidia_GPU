@@ -1,0 +1,63 @@
+name: Build, test and release
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['.github/workflows/inspect.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: release-main
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and exercise ABI adapter
+        run: |
+          make -j2
+          make test
+      - name: Extract official Photos package
+        run: |
+          curl -fLsS --retry 3 https://global.download.synology.com/download/Package/spk/SynologyPhotos/1.9.1-10928/SynologyPhotos-x86_64-1.9.1-10928.spk -o /tmp/photos.spk
+          git clone https://github.com/prt1999/SynoXtract.git /tmp/extractor
+          git -C /tmp/extractor checkout 158aa98995282b1da809a83318e26b2fcc878e69
+          sudo apt-get update -qq
+          sudo apt-get install -y libsodium-dev libmsgpack-cxx-dev
+          g++ -std=c++17 -O2 -DMSGPACK_NO_BOOST /tmp/extractor/main.cpp -lsodium -o /tmp/synoxtract
+          mkdir /tmp/spk /tmp/photos
+          /tmp/synoxtract -i /tmp/photos.spk -d /tmp/spk
+          tar xf /tmp/spk/package.tgz -C /tmp/photos
+      - name: Verify actual package patch and runtime ABI
+        run: |
+          python3 patch.py inspect /tmp/photos/usr/lib/libsynophoto-plugin-model.so
+          python3 patch.py platform /tmp/photos/usr/lib/libsynophoto-plugin-platform.so /tmp/platform-patched.so
+          python3 patch.py model /tmp/photos/usr/lib/libsynophoto-plugin-model.so /tmp/model-patched.so
+          python3 -c 'from patch import ELF,IE_LOAD,CUDA_LOAD; from pathlib import Path; ELF(Path("/tmp/photos/usr/lib/libinference_engine.so").read_bytes()).symbol(IE_LOAD,True); ELF(Path("/tmp/model-patched.so").read_bytes()).symbol(CUDA_LOAD,False)'
+          LD_LIBRARY_PATH=/tmp/photos/usr/lib python3 probe.py --lib /tmp/photos/usr/lib --xml /tmp/photos/usr/lib/plugins.xml --models /tmp/photos/models --device CPU
+      - name: Build DSM-compatible adapter
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src quay.io/pypa/manylinux2014_x86_64 bash -c 'make clean && make -j2'
+          readelf -V build/libspcuda.so
+      - name: Package
+        run: |
+          mkdir -p dist/stage/docs
+          cp build/libspcuda.so install.py patch.py probe.py README.md LICENSE dist/stage/
+          cp docs/cuda-plugin.md dist/stage/docs/
+          tar -C dist/stage -czf dist/synology-photos-cuda-x86_64.tar.gz .
+          (cd dist && sha256sum synology-photos-cuda-x86_64.tar.gz > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: synology-photos-cuda-x86_64
+          path: |
+            dist/synology-photos-cuda-x86_64.tar.gz
+            dist/SHA256SUMS
+      - name: Publish experimental release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v0.1.0-alpha.${GITHUB_RUN_NUMBER}"
+          gh release create "$tag" --target "$GITHUB_SHA" --prerelease --title "Synology Photos CUDA adapter $tag" --notes "Experimental adapter for Photos 1.9.1-10928. Requires an ABI-compatible CUDA plugin and DSM NVIDIA driver. Hardware end-to-end testing pending." dist/synology-photos-cuda-x86_64.tar.gz dist/SHA256SUMS

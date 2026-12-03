@@ -1,0 +1,102 @@
+import ctypes
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+
+from patch import ELF, IE_LOAD, CUDA_LOAD, PLATFORM, platform_patch, model_patch
+from install import registry, prepare, atomic, digest, verify, restore
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class PatchTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+        self.engine = self.path / "libinference_engine.so"
+        self.model = self.path / "libsynophoto-plugin-model.so"
+        self.platform = self.path / "libsynophoto-plugin-platform.so"
+        self.shim = self.path / "libspcuda.so"
+        for source, target, extra in [
+            ("mock_engine.cpp", self.engine, ["-Wl,-soname,libinference_engine.so"]),
+            ("mock_model.cpp", self.model, ["-L" + str(self.path), "-linference_engine", "-Wl,-rpath,$ORIGIN"]),
+            ("mock_platform.cpp", self.platform, ["-O0"]),
+        ]:
+            subprocess.run(["g++", "-shared", "-fPIC", "-std=c++14", str(ROOT / "tests" / source),
+                            "-Wl,--hash-style=gnu", "-o", str(target)] + extra, check=True)
+        shutil.copy2(ROOT / "build/libspcuda.so", self.shim)
+
+    def test_sectionless_platform(self):
+        data = bytearray(self.platform.read_bytes())
+        struct.pack_into("<Q", data, 40, 0)
+        struct.pack_into("<HHH", data, 58, 0, 0, 0)
+        self.platform.write_bytes(platform_patch(data))
+        lib = ctypes.CDLL(str(self.platform))
+        for name, expected in PLATFORM.items():
+            fn = getattr(lib, name.decode())
+            fn.restype = ctypes.c_bool
+            self.assertEqual(fn(), bool(expected))
+
+    def test_redirect_and_cpu_fallback(self):
+        self.model.write_bytes(model_patch(self.model.read_bytes()))
+        elf = ELF(self.model.read_bytes())
+        elf.symbol(CUDA_LOAD, False)
+        self.assertNotIn(IE_LOAD, elf.symbols)
+        self.assertIn(b"libspcuda.so", [elf.string(x) for x in elf.tags[1]])
+        # A fresh process ensures each fixture uses its own engine DSO.
+        program = """import ctypes, sys
+lib=ctypes.CDLL(sys.argv[1])
+lib.model.argtypes=[ctypes.c_char_p,ctypes.c_char_p,ctypes.c_size_t]
+buf=ctypes.create_string_buffer(100)
+assert lib.model(sys.argv[2].encode(),buf,len(buf)) == 0
+print(buf.value.decode())
+"""
+        for device, fail, expected in [("CPU", False, "CUDA"), ("GPU", False, "CUDA"),
+                                       ("CPU", True, "CPU:config"), ("GPU", True, "CPU"),
+                                       ("MYRIAD", False, "MYRIAD")]:
+            env = os.environ.copy()
+            if fail:
+                env["MOCK_CUDA_FAIL"] = "1"
+            else:
+                env.pop("MOCK_CUDA_FAIL", None)
+            out = subprocess.check_output(["python3", "-c", program, str(self.model), device], env=env)
+            self.assertEqual(out.decode().strip(), expected)
+
+    def test_reject_unknown(self):
+        with self.assertRaises(ValueError):
+            model_patch(self.platform.read_bytes())
+        with self.assertRaises(ValueError):
+            ELF(b"invalid")
+        with self.assertRaises(ValueError):
+            model_patch(model_patch(self.model.read_bytes()))
+
+    def test_registry_and_restore(self):
+        xml = b'<ie><plugins><plugin name="CPU" location="cpu.so"/><plugin name="GPU" location="gpu.so"/></plugins></ie>'
+        data = registry(xml, self.path, self.path / "cuda.so", True)
+        items = ET.fromstring(data).findall("./plugins/plugin")
+        self.assertEqual([p.attrib["name"] for p in items], ["CPU", "GPU", "CUDA"])
+        self.assertEqual(items[0].attrib["location"], str(self.path / "cpu.so"))
+        with self.assertRaises(ValueError):
+            registry(data, self.path, self.path / "cuda.so")
+        backup = self.path / "backup"
+        backup.mkdir()
+        orig, new = b"old", b"new"
+        (backup / "file").write_bytes(orig)
+        (self.path / "file").write_bytes(new)
+        manifest = {"file": {"original": digest(orig), "installed": digest(new),
+                             "owner": [os.getuid(), os.getgid()], "mode": 0o644}}
+        verify(self.path, manifest, "installed")
+        restore(self.path, backup, manifest)
+        verify(self.path, manifest, "original")
+        with self.assertRaises(ValueError):
+            verify(self.path, manifest, "installed")
+
+
+if __name__ == "__main__":
+    unittest.main()

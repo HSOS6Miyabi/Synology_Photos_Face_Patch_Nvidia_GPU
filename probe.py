@@ -17,6 +17,12 @@ I = C.c_int
 class API:
     def __init__(self, lib):
         self.lib = C.CDLL(str(lib), mode=C.RTLD_GLOBAL)
+        self.bind("ie_c_api_version", [], P)
+        self.bind("ie_version_free", [PP], None)
+        version = P(self.lib.ie_c_api_version())
+        if version:
+            print("Inference Engine build:", C.string_at(version).decode(errors="replace"), flush=True)
+            self.lib.ie_version_free(C.byref(version))
         self.bind("ie_core_create", [S, PP])
         self.bind("ie_core_read_network", [P, S, S, PP])
         self.bind("ie_core_load_network", [P, P, S, P, PP])
@@ -77,7 +83,7 @@ class API:
             for kind, names in (("input", inputs), ("output", outputs)):
                 for name in names:
                     self.call("network_set_" + kind + "_precision", network, name, 10)
-            executable = self.alloc(stack, "exec_network", "core_load_network", core, network, device.encode(), None)
+            executable = self.alloc(stack, "exec_network", "core_load_network", core, network, device.encode(), C.byref((P * 3)()))
             request = self.alloc(stack, "infer_request", "exec_network_create_infer_request", executable)
             for name in inputs:
                 with ExitStack() as buf:
