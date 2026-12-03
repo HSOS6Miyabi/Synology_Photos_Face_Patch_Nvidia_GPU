@@ -5,7 +5,7 @@ import argparse
 import pathlib
 import struct
 
-IE_LOAD = b"_ZN15InferenceEngine4Core11LoadNetworkERKNS_10CNNNetworkERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEERKSt3mapIS9_S9_St4lessIS9_ESaISt4pairISA_S9_EEE"
+IE_LOAD = b"_ZN15InferenceEngine4Core11LoadNetworkERKNS_10CNNNetworkERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEERKSt3mapIS9_S9_St4lessIS9_ESaISt4pairISA_S9_EEE"
 CUDA_LOAD = IE_LOAD.replace(b"LoadNetwork", b"CudaNetwork")
 IE_LIB = b"libinference_engine.so"
 SHIM = b"libspcuda.so"

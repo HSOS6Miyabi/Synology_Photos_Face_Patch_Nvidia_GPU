@@ -11,8 +11,8 @@
 // destructor, so the caller passes its return storage as the first argument.
 using Config = std::map<std::string, std::string>;
 using Load = void* (*)(void*, void*, const void*, const std::string&, const Config&);
-#define IE_LOAD "_ZN15InferenceEngine4Core11LoadNetworkERKNS_10CNNNetworkERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEERKSt3mapIS9_S9_St4lessIS9_ESaISt4pairISA_S9_EEE"
-#define CUDA_LOAD "_ZN15InferenceEngine4Core11CudaNetworkERKNS_10CNNNetworkERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEERKSt3mapIS9_S9_St4lessIS9_ESaISt4pairISA_S9_EEE"
+#define IE_LOAD "_ZN15InferenceEngine4Core11LoadNetworkERKNS_10CNNNetworkERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEERKSt3mapIS9_S9_St4lessIS9_ESaISt4pairISA_S9_EEE"
+#define CUDA_LOAD "_ZN15InferenceEngine4Core11CudaNetworkERKNS_10CNNNetworkERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEERKSt3mapIS9_S9_St4lessIS9_ESaISt4pairISA_S9_EEE"
 
 static Load original() {
     static Load fn = [] {
