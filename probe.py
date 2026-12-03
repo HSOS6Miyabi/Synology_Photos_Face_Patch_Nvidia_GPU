@@ -15,6 +15,10 @@ Z = C.c_size_t
 I = C.c_int
 
 
+class Config(C.Structure):
+    _fields_ = [("name", S), ("value", S), ("next", P)]
+
+
 class API:
     def __init__(self, lib):
         self.lib = C.CDLL(str(lib), mode=C.RTLD_GLOBAL)
@@ -84,7 +88,8 @@ class API:
             for kind, names in (("input", inputs), ("output", outputs)):
                 for name in names:
                     self.call("network_set_" + kind + "_precision", network, name, 10)
-            executable = self.alloc(stack, "exec_network", "core_load_network", core, network, device.encode(), C.byref((P * 3)()))
+            config = Config(b"ENFORCE_BF16", b"NO", None) if device == "CPU" else Config()
+            executable = self.alloc(stack, "exec_network", "core_load_network", core, network, device.encode(), C.byref(config))
             request = self.alloc(stack, "infer_request", "exec_network_create_infer_request", executable)
             for name in inputs:
                 with ExitStack() as buf:
@@ -94,13 +99,16 @@ class API:
                     for i in range(size // 4):
                         values[i] = rng.uniform(-0.5, 0.5)
             self.call("infer_request_infer", request)
+            results = {}
             for name in outputs:
                 with ExitStack() as buf:
                     ptr, size = self.buffer(buf, request, name)
-                    values = C.cast(ptr, C.POINTER(C.c_float))
-                    if not all(math.isfinite(values[i]) for i in range(size//4)):
+                    values = tuple((C.c_float * (size // 4)).from_address(ptr.value))
+                    if not all(map(math.isfinite, values)):
                         raise RuntimeError("non-finite inference output: " + name.decode())
+                    results[name] = values
             print("PASS %s: %s" % (device, path), flush=True)
+            return results
 
 
 def models(root):
@@ -123,7 +131,19 @@ def main():
     with ExitStack() as stack:
         core = api.alloc(stack, "core", "core_create", str(args.xml).encode())
         for path in models(args.models):
-            api.infer(core, path, args.device)
+            expected = api.infer(core, path, "CPU")
+            if args.device == "CPU":
+                continue
+            actual = api.infer(core, path, args.device)
+            if actual.keys() != expected.keys():
+                raise RuntimeError("output names differ: " + str(path))
+            for name, reference in expected.items():
+                output = actual[name]
+                if len(output) != len(reference) or any(
+                    abs(a - b) > 0.003 + 0.015 * abs(b) for a, b in zip(output, reference)
+                ):
+                    raise RuntimeError("CPU/CUDA output mismatch: " + str(path) + " " + name.decode())
+            print("PASS numerical comparison: " + str(path), flush=True)
 
 
 if __name__ == "__main__":

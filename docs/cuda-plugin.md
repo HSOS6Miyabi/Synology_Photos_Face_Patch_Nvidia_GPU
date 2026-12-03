@@ -14,6 +14,6 @@ The inference container uses CUDA 12 and cuDNN 9. It requires a DSM-compatible N
 
 ## Verification
 
-The CI release workflow extracts the official SPK temporarily, compiles the plugin against the bundled runtime, verifies ABI compatibility, tests the dispatch adapter, and compares the model outputs from both inference engines. The models are not redistributed.
+The CI release workflow extracts the official SPK temporarily, compiles the plugin against the bundled runtime, verifies ABI compatibility, tests the dispatch adapter, and compares the model outputs from both inference engines. The tests also exercise resized inputs, batched inputs, asynchronous requests, CPU recovery after a worker disconnect, and restoration of the actual package files during uninstall or a failed service restart. The models are not redistributed.
 
 Hardware testing requires a DSM-compatible NVIDIA driver and a GPU. The worker refuses to report CUDA readiness unless compute operators run on the CUDA provider. CPU-only integration tests do not qualify as hardware validation.

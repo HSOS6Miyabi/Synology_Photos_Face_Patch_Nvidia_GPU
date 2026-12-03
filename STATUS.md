@@ -1,0 +1,18 @@
+# Implementation status
+
+Target: Synology Photos 1.9.1-10928 on DSM 7 x86-64.
+
+| Component | Implementation | Verification |
+|---|---|---|
+| ELF adapter and device selection | Implemented | Unit tests and official SPK |
+| Legacy Inference Engine plugin | Implemented | Official runtime integration in CI |
+| IR v10 to ONNX conversion | Implemented | Five original neural networks, numerical comparison in CI |
+| Synchronous, asynchronous and resized/batched inference | Implemented | Official runtime integration in CI, CPU test mode |
+| CUDA execution provider and GPU assignment checks | Implemented | Physical NVIDIA GPU test pending |
+| Runtime CPU recovery | Implemented | Disconnect integration test in release workflow |
+| Install, uninstall and rollback | Implemented | Official package file transaction test in release workflow; DSM service integration pending |
+| CUDA container deployment | Implemented | NVIDIA driver and container toolkit on target DSM pending |
+| GitHub release packaging | Implemented | CI |
+| Full DSM photo indexing and recognition | Integration pending | Physical DSM system required |
+
+The release workflow must pass before publication. The NVIDIA hardware validation workflow can be run on a registered NVIDIA-equipped runner. CPU-mode model tests do not establish physical GPU compatibility.

@@ -20,7 +20,7 @@ sudo python3 install.py install --service-user SynologyPhotos
 sudo python3 install.py status
 ```
 
-The first command starts a local inference container with the specified GPU index. The second executes the original models on the CUDA worker under the service account before any package files are modified. Installation backs up original libraries and registry, preserves symlinks and file permissions, and restarts Photos. No external server receives photos or model tensors. The container has no network access.
+The first command starts a local inference container with the specified GPU index. The second executes the original models on the CUDA worker under the service account and compares their outputs against the original FP32 CPU engine before any package files are modified. Installation backs up original libraries and registry, preserves symlinks and file permissions, and restarts Photos. No external server receives photos or model tensors. The container has no network access.
 
 Use `docker logs synophoto-cuda` and `nvidia-smi` to verify actual inference activity. If the worker cannot load a model, the adapter returns to the original CPU engine; if a request fails during inference, it retries via the CPU plugin. System logs identify CPU fallback. The service worker can be restarted without replacing the patched libraries.
 
@@ -35,6 +35,6 @@ Uninstall before upgrading Photos. The installer verifies checksums and refuses 
 
 ## Development
 
-See [technical design and validation](docs/cuda-plugin.md). CI builds the native adapter and backend, tests symbol rewriting and compares the actual Photos models against the original Inference Engine. CPU-mode integration tests exercise the same ONNX graph translation, plugin, tensor transport and request processing as the CUDA worker. Real GPU and DSM integration results are tracked separately.
+See [technical design and validation](docs/cuda-plugin.md). CI builds the native adapter and backend, tests symbol rewriting and compares the actual Photos models against the original Inference Engine. CPU-mode integration tests exercise the same ONNX graph translation, plugin, tensor transport and request processing as the CUDA worker. The manually triggered NVIDIA hardware validation workflow requires a self-hosted Linux x86-64 runner labeled `nvidia` with Docker GPU access. DSM service integration and physical GPU validation are tracked separately.
 
 Based on [jinlife/Synology_Photos_Face_Patch](https://github.com/jinlife/Synology_Photos_Face_Patch). GPL-3.0-only.

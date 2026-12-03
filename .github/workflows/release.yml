@@ -35,6 +35,11 @@ jobs:
           GIT_LFS_SKIP_SMUDGE=1 git clone --depth 1 --branch 2021.4 https://github.com/openvinotoolkit/openvino.git /tmp/openvino
           bash scripts/build_backend.sh /tmp/openvino /tmp/photos/usr/lib
           LD_LIBRARY_PATH=/tmp/photos/usr/lib ldd -r build/libspcuda_backend.so
+      - name: Build DSM-compatible release
+        run: |
+          docker run --rm -v "$PWD:/src" -v /tmp/openvino:/sdk:ro -v /tmp/photos:/photos:ro -w /src quay.io/pypa/manylinux2014_x86_64 bash -c 'make clean && make -j2 && bash scripts/build_backend.sh /sdk /photos/usr/lib'
+          readelf -V build/libspcuda.so
+          readelf -V build/libspcuda_backend.so
       - name: Verify official package and worker integration
         run: |
           python3 patch.py platform /tmp/photos/usr/lib/libsynophoto-plugin-platform.so /tmp/platform-patched.so
@@ -49,12 +54,9 @@ jobs:
           trap 'kill "$worker" 2>/dev/null || true; cat /tmp/worker.log' EXIT
           for i in $(seq 1 60); do if [ -S "$SPCUDA_SOCKET" ]; then break; fi; sleep 1; done
           test -S "$SPCUDA_SOCKET"
-          /tmp/worker-venv/bin/python tests/compare_models.py /tmp/photos "$PWD/build/libspcuda_backend.so"
-      - name: Build DSM-compatible release
-        run: |
-          docker run --rm -v "$PWD:/src" -v /tmp/openvino:/sdk:ro -v /tmp/photos:/photos:ro -w /src quay.io/pypa/manylinux2014_x86_64 bash -c 'make clean && make -j2 && bash scripts/build_backend.sh /sdk /photos/usr/lib'
-          readelf -V build/libspcuda.so
-          readelf -V build/libspcuda_backend.so
+          /tmp/worker-venv/bin/python tests/compare_models.py /tmp/photos "$PWD/build/libspcuda_backend.so" --kill-worker "$worker"
+      - name: Test installer and rollback on official package files
+        run: sudo python3 tests/install_integration.py /tmp/photos "$PWD/build/libspcuda.so" "$PWD/build/libspcuda_backend.so"
       - name: Package
         run: |
           mkdir -p dist/stage/docs dist/stage/backend
@@ -75,4 +77,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="v0.2.0-alpha.${GITHUB_RUN_NUMBER}"
-          gh release create "$tag" --target "$GITHUB_SHA" --prerelease --title "Synology Photos CUDA $tag" --notes "Includes the native legacy inference plugin and NVIDIA CUDA worker. Original model numerical parity tested using the worker CPU test mode. Hardware end-to-end testing pending." dist/synology-photos-cuda-x86_64.tar.gz dist/SHA256SUMS
+          gh release create "$tag" --target "$GITHUB_SHA" --prerelease --title "Synology Photos CUDA $tag" --notes "Includes the native legacy inference plugin and NVIDIA CUDA worker. Official model numerical parity, dynamic shapes, asynchronous inference, disconnect recovery and installer rollback tested in CPU test mode. Hardware end-to-end testing pending." dist/synology-photos-cuda-x86_64.tar.gz dist/SHA256SUMS

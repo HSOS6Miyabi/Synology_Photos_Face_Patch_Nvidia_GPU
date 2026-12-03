@@ -80,7 +80,7 @@ class Backend:
                 opts.enable_profiling = True
                 opts.profile_file_prefix = str(Path(tempfile.gettempdir()) / ("spcuda-" + key.hex()[:16]))
             providers = [self.provider] if self.cpu else [
-                (self.provider, {"device_id": self.device, "cudnn_conv_algo_search": "HEURISTIC"}),
+                (self.provider, {"device_id": self.device, "cudnn_conv_algo_search": "HEURISTIC", "use_tf32": 0}),
                 "CPUExecutionProvider"]
             session = ort.InferenceSession(model.SerializeToString(), sess_options=opts, providers=providers)
             session.disable_fallback()
@@ -96,8 +96,9 @@ class Backend:
                 try:
                     events = json.loads(profile.read_text())
                     compute = [e["args"] for e in events if e.get("cat") == "Node"
+                               and e.get("name", "").endswith("_kernel_time")
                                and e.get("args", {}).get("op_name") in
-                               ("Conv", "FusedConv", "NhwcConv", "Gemm", "MatMul")]
+                               ("Conv", "FusedConv", "NhwcConv", "Gemm", "FusedGemm", "MatMul", "FusedMatMul")]
                     if not compute or not all(e.get("provider") == self.provider for e in compute):
                         raise RuntimeError("neural network compute operators were not assigned to CUDA")
                 finally:

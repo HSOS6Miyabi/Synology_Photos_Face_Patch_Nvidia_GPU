@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Compare the original runtime against the adapter on real Photos models."""
+import argparse
 import ctypes as C
 from contextlib import ExitStack
 import os
+import signal
+import socket
+import time
 from pathlib import Path
 import sys
 import tempfile
@@ -10,11 +14,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from install import registry
-from probe import API, P, PP, I, Z, models
-
-
-class Config(C.Structure):
-    _fields_ = [("name", C.c_char_p), ("value", C.c_char_p), ("next", P)]
+from probe import API, Config, P, Z, models
 
 
 class Dimensions(C.Structure):
@@ -29,7 +29,7 @@ class InputShapes(C.Structure):
     _fields_ = [("shapes", C.POINTER(InputShape)), ("shape_num", Z)]
 
 
-def infer(api, core, path, device, seed, dimensions=None, async_mode=False):
+def infer(api, core, path, device, seed, dimensions=None, async_mode=False, before_infer=None):
     with ExitStack() as stack:
         network = api.alloc(stack, "network", "core_read_network", core, str(path).encode(), b"")
         ins, outs = api.names(network, "input"), api.names(network, "output")
@@ -50,6 +50,8 @@ def infer(api, core, path, device, seed, dimensions=None, async_mode=False):
                 ptr, size = api.buffer(buf, request, name)
                 array = rng.normal(0, 0.5, size//4).astype(np.float32)
                 C.memmove(ptr, array.ctypes.data, size)
+        if before_infer:
+            before_infer()
         if async_mode:
             api.call("infer_request_infer_async", request)
             api.call("infer_request_wait", request, -1)
@@ -64,7 +66,12 @@ def infer(api, core, path, device, seed, dimensions=None, async_mode=False):
 
 
 def main():
-    root, plugin = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("root", type=Path)
+    parser.add_argument("plugin", type=Path)
+    parser.add_argument("--kill-worker", type=int)
+    args = parser.parse_args()
+    root, plugin = args.root.resolve(), args.plugin.resolve()
     lib = root / "usr/lib"
     api = API(lib / "libinference_engine_c_api.so")
     api.bind("ie_network_reshape", [P, InputShapes])
@@ -100,6 +107,27 @@ def main():
                         failures.append(str(e))
         if failures:
             raise AssertionError("\n".join(failures))
+        for model in models(root / "models"):
+            api.infer(core, model, "CPU")
+            api.infer(core, model, "CUDA")
+        if args.kill_worker:
+            model = next(p for p in models(root / "models") if p.name == "PNet.xml")
+            expected = infer(api, core, model, "CPU", 47)
+            def disconnect():
+                os.kill(args.kill_worker, signal.SIGTERM)
+                for _ in range(100):
+                    try:
+                        with socket.socket(socket.AF_UNIX) as s:
+                            s.connect(os.environ["SPCUDA_SOCKET"])
+                    except OSError:
+                        return
+                    time.sleep(0.05)
+                raise RuntimeError("worker still listening")
+            os.environ.pop("SPCUDA_STRICT", None)
+            actual = infer(api, core, model, "CUDA", 47, before_infer=disconnect)
+            for key in expected:
+                np.testing.assert_allclose(actual[key], expected[key], rtol=0.015, atol=0.003)
+            print("PASS CPU recovery after worker disconnect", flush=True)
 
 
 if __name__ == "__main__":

@@ -182,7 +182,7 @@ class Executable final : public IE::ExecutableNetworkThreadSafeDefault {
                 item.second->setPrecision(desc.getPrecision());
                 item.second->setLayout(desc.getLayout());
             }
-            cpu_ = std::make_unique<IE::ExecutableNetwork>(cpu_core_->LoadNetwork(model, "CPU"));
+            cpu_ = std::make_unique<IE::ExecutableNetwork>(cpu_core_->LoadNetwork(model, "CPU", {{"ENFORCE_BF16", "NO"}}));
         }
         auto request = cpu_->CreateInferRequest();
         for (auto& item : inputs) request.SetBlob(item.first, item.second);
