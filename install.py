@@ -320,10 +320,14 @@ def install(args, root, lib, backup):
             info = manifest[path.name]
             atomic(path, data, info["mode"], tuple(info["owner"]), info["attrs"])
         verify(lib, manifest, "installed")
+        if load_manifest(lib, backup) != manifest:
+            raise ValueError("installation manifest changed")
         service("start")
     except BaseException:
         if modified:
             service("stop")
+            if load_manifest(lib, backup) != manifest:
+                raise ValueError("installation manifest changed")
             verify(lib, manifest, "either")
             restore(lib, backup, manifest)
             verify(lib, manifest, "original")

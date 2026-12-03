@@ -97,6 +97,7 @@ def main():
     infer(1, b"M")  # six-entry cache evicted the first graph
     with ThreadPoolExecutor(max_workers=12) as pool:
         list(pool.map(infer, [1] * 36))
+        list(pool.map(infer, list(range(10, 46))))
     with socket_client() as conn:
         conn.sendall(struct.pack("<I", 0xffffffff))
         status(conn, False)
@@ -108,7 +109,7 @@ def main():
         send(conn, xml)
         send(conn, weights)
         status(conn, False)
-    infer(1, b"H")
+    infer(1)
     assert tensor_bytes([2, 2]) == 16
     try:
         tensor_bytes([2**63])

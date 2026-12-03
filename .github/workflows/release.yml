@@ -62,7 +62,7 @@ jobs:
       - name: Build and exercise the deployment container
         run: |
           docker build -t spcuda-release-test backend
-          mkdir -p /tmp/spcuda-container
+          sudo install -d -m 0755 -o root -g "$(id -g)" /tmp/spcuda-container
           docker run -d --name spcuda-release-test --network none --security-opt no-new-privileges --cap-drop ALL --cap-add CHOWN -v /tmp/spcuda-container:/test spcuda-release-test --cpu-test --socket /test/worker.sock --gid "$(id -g)"
           trap 'docker logs spcuda-release-test || true; docker rm -f spcuda-release-test || true' EXIT
           export SPCUDA_SOCKET=/tmp/spcuda-container/worker.sock

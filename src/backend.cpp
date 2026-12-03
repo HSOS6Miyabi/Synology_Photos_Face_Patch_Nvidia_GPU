@@ -280,11 +280,11 @@ public:
     }
     void infer(const IE::BlobMap& inputs, const IE::BlobMap& outputs) {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (!setting("SPCUDA_STRICT") && std::chrono::steady_clock::now() < retry_after_) {
+            cpu_fallback(inputs, outputs);
+            return;
+        }
         try {
-            if (!setting("SPCUDA_STRICT") && std::chrono::steady_clock::now() < retry_after_) {
-                cpu_fallback(inputs, outputs);
-                return;
-            }
             auto socket = connect_worker();
             socket->send_frame(std::string("I"));
             for (const auto& name : inputs_) {

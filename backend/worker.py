@@ -15,6 +15,7 @@ import stat
 import struct
 import tempfile
 import threading
+import time
 
 import numpy as np
 import onnx
@@ -119,7 +120,8 @@ class Backend:
         if self.provider not in ort.get_available_providers():
             raise RuntimeError("required execution provider unavailable: " + self.provider)
         self.cache = OrderedDict()
-        self.lock = threading.Lock()
+        self.active = {}
+        self.lock = threading.Condition()
         if not cpu:
             # A registered provider alone does not demonstrate access to a CUDA device.
             graph = H.make_graph(
@@ -166,31 +168,49 @@ class Backend:
                 validate_profile(json.loads(profile.read_text()), self.provider)
             return session
 
+    def _acquire(self, key):
+        self.cache.move_to_end(key)
+        self.active[key] += 1
+        return self.cache[key]
+
     def cached(self, key):
         with self.lock:
-            value = self.cache.get(key)
-            if value is not None:
-                self.cache.move_to_end(key)
-            return value
+            return self._acquire(key) if key in self.cache else None
+
+    def release(self, key):
+        with self.lock:
+            self.active[key] -= 1
+            self.lock.notify_all()
 
     def compile(self, key, xml, weights):
+        deadline = time.monotonic() + 120
         with self.lock:
-            if key in self.cache:
-                self.cache.move_to_end(key)
-                return self.cache[key]
+            while True:
+                if key in self.cache:
+                    return self._acquire(key)
+                if len(self.cache) < self.cache_size:
+                    break
+                victim = next((k for k in self.cache if self.active[k] == 0), None)
+                if victim is not None:
+                    del self.cache[victim]
+                    del self.active[victim]
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("all CUDA model sessions are in use")
+                self.lock.wait(remaining)
             model, inputs, outputs = convert(xml, weights)
-            # Evict before allocation to limit the number of retained CUDA sessions.
-            while len(self.cache) >= self.cache_size:
-                self.cache.popitem(last=False)
             session = self.session(model)
             value = session, inputs, outputs
             self.cache[key] = value
+            self.active[key] = 1
             logging.info("Loaded %s with %s", model.graph.name, self.provider)
             return value
 
     def connection(self, conn):
         with conn:
             conn.settimeout(180)
+            key, value, session = None, None, None
             try:
                 if recv(conn, limit=7) != b"SPCUDA2":
                     raise ValueError("unsupported protocol")
@@ -239,13 +259,18 @@ class Backend:
                     send(conn, str(exc).encode()[:4096] or b"CUDA request failed")
                 except OSError:
                     pass
+            finally:
+                if value is not None:
+                    # Drop local references before allowing eviction.
+                    value = session = None
+                    self.release(key)
 
 
 def socket_lock(path):
     fd = os.open(str(path) + ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid() or info.st_mode & 0o077:
             raise ValueError("unsafe worker lock")
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return fd

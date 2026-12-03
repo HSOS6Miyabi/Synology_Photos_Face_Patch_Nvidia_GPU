@@ -19,6 +19,18 @@ class Config(C.Structure):
     _fields_ = [("name", S), ("value", S), ("next", P)]
 
 
+class Dimensions(C.Structure):
+    _fields_ = [("ranks", Z), ("dims", Z * 8)]
+
+
+class InputShape(C.Structure):
+    _fields_ = [("name", S), ("shape", Dimensions)]
+
+
+class InputShapes(C.Structure):
+    _fields_ = [("shapes", C.POINTER(InputShape)), ("shape_num", Z)]
+
+
 class API:
     def __init__(self, lib):
         self.lib = C.CDLL(str(lib), mode=C.RTLD_GLOBAL)
@@ -33,6 +45,9 @@ class API:
         self.bind("ie_core_load_network", [P, P, S, P, PP])
         self.bind("ie_exec_network_create_infer_request", [P, PP])
         self.bind("ie_infer_request_infer", [P])
+        self.bind("ie_infer_request_infer_async", [P])
+        self.bind("ie_infer_request_wait", [P, C.c_int64])
+        self.bind("ie_network_reshape", [P, InputShapes])
         self.bind("ie_infer_request_get_blob", [P, S, PP])
         self.bind("ie_blob_byte_size", [P, C.POINTER(I)])
         self.bind("ie_blob_get_buffer", [P, PP])
@@ -81,10 +96,15 @@ class API:
             raise RuntimeError("invalid FP32 tensor buffer")
         return ptr, size.value
 
-    def infer(self, core, path, device):
+    def infer(self, core, path, device, dimensions=None, async_mode=False):
         with ExitStack() as stack:
             network = self.alloc(stack, "network", "core_read_network", core, str(path).encode(), b"")
             inputs, outputs = self.names(network, "input"), self.names(network, "output")
+            if dimensions is not None:
+                if len(inputs) != 1:
+                    raise ValueError("expected one input for the resized model")
+                shape = InputShape(inputs[0], Dimensions(len(dimensions), (Z * 8)(*dimensions)))
+                self.call("network_reshape", network, InputShapes(C.pointer(shape), 1))
             for kind, names in (("input", inputs), ("output", outputs)):
                 for name in names:
                     self.call("network_set_" + kind + "_precision", network, name, 10)
@@ -98,7 +118,11 @@ class API:
                     values = (C.c_float * (size // 4)).from_address(ptr.value)
                     for i in range(size // 4):
                         values[i] = rng.uniform(-0.5, 0.5)
-            self.call("infer_request_infer", request)
+            if async_mode:
+                self.call("infer_request_infer_async", request)
+                self.call("infer_request_wait", request, -1)
+            else:
+                self.call("infer_request_infer", request)
             results = {}
             for name in outputs:
                 with ExitStack() as buf:
@@ -107,7 +131,7 @@ class API:
                     if not all(map(math.isfinite, values)):
                         raise RuntimeError("non-finite inference output: " + name.decode())
                     results[name] = values
-            print("PASS %s: %s" % (device, path), flush=True)
+            print("PASS %s: %s shape=%s" % (device, path, dimensions or "default"), flush=True)
             return results
 
 
@@ -137,19 +161,26 @@ def main():
     with ExitStack() as stack:
         core = api.alloc(stack, "core", "core_create", str(args.xml).encode())
         for path in models(args.models):
-            expected = api.infer(core, path, "CPU")
-            if args.device == "CPU":
-                continue
-            actual = api.infer(core, path, args.device)
-            if actual.keys() != expected.keys():
-                raise RuntimeError("output names differ: " + str(path))
-            for name, reference in expected.items():
-                output = actual[name]
-                if len(output) != len(reference) or any(
-                    abs(a - b) > 0.003 + 0.015 * abs(b) for a, b in zip(output, reference)
-                ):
-                    raise RuntimeError("CPU/CUDA output mismatch: " + str(path) + " " + name.decode())
-            print("PASS numerical comparison: " + str(path), flush=True)
+            cases = [(None, False)]
+            if path.name == "PNet.xml":
+                cases.append(([1, 3, 128, 96], True))
+            if path.name in ("ONet.xml", "RNet.xml"):
+                size = 48 if path.name == "ONet.xml" else 24
+                cases.append(([4, 3, size, size], True))
+            for dimensions, async_mode in cases:
+                expected = api.infer(core, path, "CPU", dimensions, async_mode)
+                if args.device == "CPU":
+                    continue
+                actual = api.infer(core, path, args.device, dimensions, async_mode)
+                if actual.keys() != expected.keys():
+                    raise RuntimeError("output names differ: " + str(path))
+                for name, reference in expected.items():
+                    output = actual[name]
+                    if len(output) != len(reference) or any(
+                        abs(a - b) > 0.003 + 0.015 * abs(b) for a, b in zip(output, reference)
+                    ):
+                        raise RuntimeError("CPU/CUDA output mismatch: " + str(path) + " " + name.decode())
+                print("PASS numerical comparison: %s shape=%s" % (path, dimensions or "default"), flush=True)
 
 
 if __name__ == "__main__":
