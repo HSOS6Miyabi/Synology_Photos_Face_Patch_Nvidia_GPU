@@ -1,0 +1,27 @@
+name: Inspect Photos package
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/inspect.yml']
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download and inspect
+        shell: bash
+        run: |
+          set -euxo pipefail
+          curl -fL --retry 2 https://global.download.synology.com/download/Package/spk/SynologyPhotos/1.9.1-10928/SynologyPhotos-x86_64-1.9.1-10928.spk -o photos.spk
+          mkdir spk pkg
+          tar xf photos.spk -C spk
+          tar xf spk/package.tgz -C pkg
+          find pkg -iname '*openvino*' -o -iname '*inference_engine*' -o -iname '*plugins.xml' -o -iname '*model*.so*' -o -iname '*platform*.so*' -o -iname '*.xml' -o -iname '*.icd'
+          for f in pkg/usr/lib/libsynophoto-plugin-{model,platform}.so pkg/usr/lib/libopenvino.so* pkg/usr/lib/libinference_engine.so*; do
+            test -f "$f" || continue
+            echo "FILE: $f"
+            readelf -d "$f" | grep -E 'NEEDED|SONAME|RPATH|RUNPATH' || true
+            readelf -W --dyn-syms "$f" | c++filt | grep -E 'IsSupportedIE|IeNetwork::(Initialize|SwitchDeviceIfNeeded|IsSupported)|Core::(LoadNetwork|compile_model|Core\()' | head -50 || true
+            strings "$f" | grep -E 'intel.icd|openvino_cache|^20[0-9]{2}\.[0-9]+\.[0-9]+|^GPU$|^CPU$|^.*plugins.xml$' | cut -c1-200 | head -50 || true
+          done
+          find pkg -name plugins.xml -exec cat {} \;
