@@ -274,7 +274,7 @@ def save_backup(lib, backup, snapshot, changes):
         for path, replacement in changes.items():
             data, (mode, owner, attrs) = snapshot[path]
             manifest[path.name] = dict(original=digest(data) if data is not None else None,
-                                       installed=digest(replacement), mode=mode, owner=owner, attrs=attrs)
+                                       installed=digest(replacement), mode=mode, owner=list(owner), attrs=attrs)
             if data is not None:
                 atomic(staging / path.name, data, 0o600)
         links = {key[1].name: value.name for key, value in snapshot.items() if isinstance(key, tuple)}

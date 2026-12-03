@@ -6,6 +6,7 @@ from contextlib import ExitStack
 import os
 import signal
 import socket
+import subprocess
 import time
 from pathlib import Path
 import sys
@@ -14,19 +15,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from install import registry
-from probe import API, Config, P, Z, I, models
-
-
-class Dimensions(C.Structure):
-    _fields_ = [("ranks", Z), ("dims", Z * 8)]
-
-
-class InputShape(C.Structure):
-    _fields_ = [("name", C.c_char_p), ("shape", Dimensions)]
-
-
-class InputShapes(C.Structure):
-    _fields_ = [("shapes", C.POINTER(InputShape)), ("shape_num", Z)]
+from probe import API, Config, Dimensions, InputShape, InputShapes, P, Z, I, models
 
 
 class TensorDesc(C.Structure):
@@ -132,9 +121,6 @@ def main():
     root, plugin = args.root.resolve(), args.plugin.resolve()
     lib = root / "usr/lib"
     api = API(lib / "libinference_engine_c_api.so")
-    api.bind("ie_network_reshape", [P, InputShapes])
-    api.bind("ie_infer_request_infer_async", [P])
-    api.bind("ie_infer_request_wait", [P, C.c_int64])
     with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
         xml = Path(temp) / "plugins.xml"
         xml.write_bytes(registry((lib / "plugins.xml").read_bytes(), lib, plugin, True))
@@ -165,9 +151,9 @@ def main():
                         failures.append(str(e))
         if failures:
             raise AssertionError("\n".join(failures))
-        for model in models(root / "models"):
-            api.infer(core, model, "CPU")
-            api.infer(core, model, "CUDA")
+        subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] / "probe.py"),
+                        "--lib", str(lib), "--xml", str(xml),
+                        "--models", str(root / "models")], check=True)
         exercise_external_blobs(api, core, next(p for p in models(root / "models") if p.name == "PNet.xml"))
         if args.kill_worker:
             model = next(p for p in models(root / "models") if p.name == "PNet.xml")

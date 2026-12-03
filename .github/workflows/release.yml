@@ -71,9 +71,11 @@ jobs:
           /tmp/worker-venv/bin/python tests/worker_protocol.py
           # The production worker must reject missing GPU hardware instead of
           # creating a socket backed by the CPU provider.
-          if docker run --rm --network none spcuda-release-test --check-only; then
+          if docker run --rm --network none spcuda-release-test --check-only > /tmp/no-gpu.log 2>&1; then
             echo "CUDA startup unexpectedly passed without GPU access" >&2; exit 1
           fi
+          cat /tmp/no-gpu.log
+          grep -E 'required execution provider failed to initialize|required execution provider unavailable|CUDA startup calculation failed|CUDA failure|CUDA error' /tmp/no-gpu.log
       - name: Package
         run: |
           mkdir -p dist/stage/docs dist/stage/backend
