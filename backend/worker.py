@@ -144,10 +144,13 @@ def check_cuda_device(device):
 
 
 class Backend:
-    def __init__(self, cpu=False, device=0, cache_size=6, gpu_memory_mib=512):
+    def __init__(self, cpu=False, device=0, cache_size=6, gpu_memory_mib=512, instance_id=""):
         if device < 0 or not 1 <= cache_size <= 64 or gpu_memory_mib < 64:
             raise ValueError("invalid worker resource configuration")
         self.cpu, self.device = cpu, device
+        self.instance_id = instance_id.encode("ascii")
+        if len(self.instance_id) > 64:
+            raise ValueError("invalid instance identifier")
         self.cache_size, self.gpu_memory_mib = cache_size, gpu_memory_mib
         self.provider = "CPUExecutionProvider" if cpu else "CUDAExecutionProvider"
         if self.provider not in ort.get_available_providers():
@@ -248,7 +251,12 @@ class Backend:
             conn.settimeout(180)
             key, value, session = None, None, None
             try:
-                if recv(conn, limit=7) != b"SPCUDA2":
+                command = recv(conn, limit=32)
+                if command == b"SPCUDA_HEALTH":
+                    send(conn, b"CPU" if self.cpu else b"CUDA")
+                    send(conn, self.instance_id)
+                    return
+                if command != b"SPCUDA2":
                     raise ValueError("unsupported protocol")
                 key = bytes(recv(conn, limit=32))
                 if len(key) not in (0, 32):
@@ -343,17 +351,18 @@ def main():
     ap.add_argument("--max-clients", type=int, default=8)
     ap.add_argument("--cpu-test", action="store_true")
     ap.add_argument("--check-only", action="store_true")
+    ap.add_argument("--instance-id", default="")
     args = ap.parse_args()
     if not 1 <= args.max_clients <= 32:
         ap.error("max-clients must be between 1 and 32")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     if args.check_only:
-        Backend(args.cpu_test, args.device, args.cache_size, args.gpu_memory_mib)
+        Backend(args.cpu_test, args.device, args.cache_size, args.gpu_memory_mib, args.instance_id)
         return
     fd = socket_lock(args.socket)
     try:
         clear_stale_socket(args.socket)
-        backend = Backend(args.cpu_test, args.device, args.cache_size, args.gpu_memory_mib)
+        backend = Backend(args.cpu_test, args.device, args.cache_size, args.gpu_memory_mib, args.instance_id)
         limit = threading.BoundedSemaphore(args.max_clients)
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
             server.bind(str(args.socket))

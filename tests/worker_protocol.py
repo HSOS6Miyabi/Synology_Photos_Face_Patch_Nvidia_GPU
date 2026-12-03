@@ -90,6 +90,10 @@ def infer(factor, expected=None, bad_shape=False):
 
 
 def main():
+    with socket_client() as conn:
+        send(conn, b"SPCUDA_HEALTH")
+        assert recv(conn, limit=8) == b"CPU"
+        assert recv(conn, limit=64) == b""
     infer(1, b"M")
     infer(1, b"H")
     infer(1, b"H", bad_shape=True)
