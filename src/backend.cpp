@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+#include <cstdint>
 #include <inference_engine.hpp>
 #include <cpp_interfaces/interface/ie_iplugin_internal.hpp>
 #include <cpp_interfaces/impl/ie_executable_network_thread_safe_default.hpp>
@@ -65,7 +66,7 @@ class Socket {
     }
 public:
     Socket() {
-        auto path = std::getenv("SPCUDA_SOCKET");
+        const char* path = std::getenv("SPCUDA_SOCKET");
         if (!path) path = "/var/run/synophoto-cuda/worker.sock";
         sockaddr_un address{};
         address.sun_family = AF_UNIX;

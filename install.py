@@ -72,7 +72,7 @@ def prepare(lib, plugin, shim):
     engine = ELF((lib / "libinference_engine.so").read_bytes())
     engine.symbol(IE_LOAD, True)
     ELF(shim.read_bytes()).symbol(CUDA_LOAD, True)
-    ELF(plugin.read_bytes())
+    ELF(plugin.read_bytes()).symbol(b"CreatePluginEngine", True)
     # Preserve symlinks; patch each distinct real library exactly once.
     changes = {}
     candidates = [lib / (MODEL + suffix) for suffix in ("", ".1", ".1.0")]
@@ -113,10 +113,12 @@ def preflight(root, lib, plugin, user):
         cmd = [sys.executable, str(BASE / "probe.py"), "--lib", str(lib),
                "--xml", str(xml), "--models", str(root / "models")]
         env = os.environ.copy()
+    env.pop("SPCUDA_TEST_CPU", None)
+    env["SPCUDA_STRICT"] = "1"
         env["LD_LIBRARY_PATH"] = str(lib) + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
         if user:
             pwd.getpwnam(user)
-            cmd = ["sudo", "-u", user, "env", "LD_LIBRARY_PATH=" + env["LD_LIBRARY_PATH"]] + cmd
+            cmd = ["sudo", "-u", user, "env", "-u", "SPCUDA_TEST_CPU", "SPCUDA_STRICT=1", "LD_LIBRARY_PATH=" + env["LD_LIBRARY_PATH"]] + cmd
         subprocess.run(cmd, env=env, check=True, timeout=600)
 
 
@@ -209,15 +211,13 @@ def main():
     ap.add_argument("action", choices=["check", "install", "uninstall", "status"])
     ap.add_argument("--root", type=pathlib.Path, default=pathlib.Path("/var/packages/SynologyPhotos/target"))
     ap.add_argument("--backup", type=pathlib.Path, default=pathlib.Path("/var/packages/SynologyPhotos/var/nvidia-patch"))
-    ap.add_argument("--plugin", type=pathlib.Path)
+    ap.add_argument("--plugin", type=pathlib.Path, default=BASE / PLUGIN)
     ap.add_argument("--shim", type=pathlib.Path, default=BASE / LIBRARY)
     ap.add_argument("--service-user", default=None, help="run model preflight under this DSM account")
     args = ap.parse_args()
     root = args.root.resolve(strict=True)
     lib = (root / "usr/lib").resolve(strict=True)
     backup = args.backup.resolve()
-    if args.action in ("check", "install") and args.plugin is None:
-        ap.error("--plugin is required")
     if args.action in ("install", "uninstall") and os.geteuid() != 0:
         ap.error("run this operation as root")
     if args.action == "check":

@@ -4,6 +4,8 @@
 import argparse
 from collections import OrderedDict
 import hashlib
+import json
+import tempfile
 import logging
 import os
 from pathlib import Path
@@ -64,7 +66,7 @@ class Backend:
         self.lock = threading.Lock()
 
     def compile(self, xml, weights):
-        key = hashlib.sha256(xml + weights).digest()
+        key = hashlib.sha256(struct.pack('<I', len(xml)) + xml + weights).digest()
         with self.lock:
             if key in self.cache:
                 self.cache.move_to_end(key)
@@ -73,6 +75,9 @@ class Backend:
             opts = ort.SessionOptions()
             opts.intra_op_num_threads = 2
             opts.inter_op_num_threads = 1
+            if not self.cpu:
+                opts.enable_profiling = True
+                opts.profile_file_prefix = str(Path(tempfile.gettempdir()) / ("spcuda-" + key.hex()[:16]))
             providers = [self.provider] if self.cpu else [
                 (self.provider, {"device_id": self.device, "cudnn_conv_algo_search": "HEURISTIC"}),
                 "CPUExecutionProvider"]
@@ -80,6 +85,22 @@ class Backend:
             session.disable_fallback()
             if self.provider not in session.get_providers():
                 raise RuntimeError("required execution provider failed to initialize")
+            if not self.cpu:
+                # Confirm a compute-intensive operation actually executes on the CUDA provider.
+                feeds = {i.name: np.zeros(i.shape, dtype=np.float32) for i in session.get_inputs()}
+                try:
+                    session.run(None, feeds)
+                finally:
+                    profile = Path(session.end_profiling())
+                try:
+                    events = json.loads(profile.read_text())
+                    compute = [e["args"] for e in events if e.get("cat") == "Node"
+                               and e.get("args", {}).get("op_name") in
+                               ("Conv", "FusedConv", "NhwcConv", "Gemm", "MatMul")]
+                    if not compute or not all(e.get("provider") == self.provider for e in compute):
+                        raise RuntimeError("neural network compute operators were not assigned to CUDA")
+                finally:
+                    profile.unlink(missing_ok=True)
             value = session, inputs, outputs
             self.cache[key] = value
             while len(self.cache) > CACHE_LIMIT:
@@ -116,8 +137,10 @@ class Backend:
                 return
             while True:
                 try:
+                    conn.settimeout(None)
                     if recv(conn) != b"I":
                         raise ValueError("invalid inference request")
+                    conn.settimeout(180)
                     feeds = {}
                     for name, onnx_name in input_map.items():
                         raw = recv(conn)

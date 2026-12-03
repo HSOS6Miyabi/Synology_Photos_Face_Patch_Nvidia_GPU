@@ -32,7 +32,7 @@ jobs:
           tar xf /tmp/spk/package.tgz -C /tmp/photos
       - name: Build compatible native plugin
         run: |
-          git clone --depth 1 --branch 2021.4 https://github.com/openvinotoolkit/openvino.git /tmp/openvino
+          GIT_LFS_SKIP_SMUDGE=1 git clone --depth 1 --branch 2021.4 https://github.com/openvinotoolkit/openvino.git /tmp/openvino
           bash scripts/build_backend.sh /tmp/openvino /tmp/photos/usr/lib
           LD_LIBRARY_PATH=/tmp/photos/usr/lib ldd -r build/libspcuda_backend.so
       - name: Verify official package and worker integration

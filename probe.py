@@ -4,6 +4,7 @@
 import argparse
 import ctypes as C
 import math
+import random
 from pathlib import Path
 from contextlib import ExitStack
 
@@ -88,7 +89,10 @@ class API:
             for name in inputs:
                 with ExitStack() as buf:
                     ptr, size = self.buffer(buf, request, name)
-                    C.memset(ptr, 0, size)
+                    rng = random.Random(123)
+                    values = (C.c_float * (size // 4)).from_address(ptr.value)
+                    for i in range(size // 4):
+                        values[i] = rng.uniform(-0.5, 0.5)
             self.call("infer_request_infer", request)
             for name in outputs:
                 with ExitStack() as buf:
