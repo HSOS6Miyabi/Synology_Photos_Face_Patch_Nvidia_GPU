@@ -5,7 +5,7 @@ on:
     paths: ['.github/workflows/inspect.yml']
 jobs:
   inspect:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - name: Download and inspect
@@ -18,8 +18,7 @@ jobs:
           xxd -l 128 photos.spk
           git clone https://github.com/prt1999/SynoXtract.git extractor
           git -C extractor checkout 158aa98995282b1da809a83318e26b2fcc878e69
-          sudo apt-get update -qq
-          sudo apt-get install -y libsodium-dev libmsgpack-cxx-dev
+          sudo apt-get install -y libsodium-dev libmsgpack-cxx-dev || (sudo apt-get update -qq && sudo apt-get install -y libsodium-dev libmsgpack-cxx-dev)
           g++ -std=c++17 -O2 -DMSGPACK_NO_BOOST extractor/main.cpp -lsodium -o synoxtract
           ./synoxtract -i photos.spk -d spk
           tar xf spk/package.tgz -C pkg
