@@ -1,6 +1,6 @@
 # Implementation status
 
-Target: Synology Photos 1.9.1-10928 on DSM 7 x86-64.
+Target: Synology Photos 1.9.1-10928 on DSM 7.2+ x86-64.
 
 | Component | Implementation | Verification |
 |---|---|---|

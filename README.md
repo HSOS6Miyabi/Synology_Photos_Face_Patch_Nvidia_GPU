@@ -4,7 +4,7 @@ A native compatibility plugin and local CUDA inference service for Synology Phot
 
 ## Requirements
 
-- DSM 7 x86-64 and Synology Photos 1.9.1-10928. Other package versions need ABI and model validation.
+- DSM 7.2 or newer, x86-64 and Synology Photos 1.9.1-10928. Other package versions need ABI and model validation.
 - A working NVIDIA driver for the DSM kernel and NVIDIA Container Toolkit (Docker GPU access).
 - A CUDA 12-compatible GPU and driver, sufficient VRAM, Python 3.8+ and root access.
 - A backup of the Photos configuration and database.

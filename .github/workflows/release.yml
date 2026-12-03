@@ -37,9 +37,10 @@ jobs:
           LD_LIBRARY_PATH=/tmp/photos/usr/lib ldd -r build/libspcuda_backend.so
       - name: Build DSM-compatible release
         run: |
-          docker run --rm -v "$PWD:/src" -v /tmp/openvino:/sdk:ro -v /tmp/photos:/photos:ro -w /src quay.io/pypa/manylinux2014_x86_64 bash -c 'make clean && make -j2 && bash scripts/build_backend.sh /sdk /photos/usr/lib'
-          readelf -V build/libspcuda.so
-          readelf -V build/libspcuda_backend.so
+          docker run --rm -v "$PWD:/src" -v /tmp/openvino:/sdk:ro -v /tmp/photos:/photos:ro -w /src debian:12 bash -c 'set -e; apt-get update -qq; apt-get install -y -qq --no-install-recommends g++ make; make clean && make -j2 && bash scripts/build_backend.sh /sdk /photos/usr/lib; rm build/libinference_engine.so'
+          readelf -d build/libspcuda_backend.so
+          LD_LIBRARY_PATH=/tmp/photos/usr/lib ldd -r build/libspcuda_backend.so
+          LD_LIBRARY_PATH=/tmp/photos/usr/lib python3 -c 'import ctypes; ctypes.CDLL("build/libspcuda_backend.so")'
       - name: Verify official package and worker integration
         run: |
           python3 patch.py platform /tmp/photos/usr/lib/libsynophoto-plugin-platform.so /tmp/platform-patched.so

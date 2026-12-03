@@ -11,34 +11,40 @@ jobs:
       - uses: actions/checkout@v4
       - name: Confirm GPU access
         run: nvidia-smi
+      - name: Allocate test directory
+        run: echo "SPCUDA_TEST_DIR=$(mktemp -d "$RUNNER_TEMP/spcuda.XXXXXXXX")" >> "$GITHUB_ENV"
       - name: Extract official Photos package
         run: |
-          curl -fLsS --retry 3 https://global.download.synology.com/download/Package/spk/SynologyPhotos/1.9.1-10928/SynologyPhotos-x86_64-1.9.1-10928.spk -o /tmp/photos.spk
-          git clone https://github.com/prt1999/SynoXtract.git /tmp/extractor
-          git -C /tmp/extractor checkout 158aa98995282b1da809a83318e26b2fcc878e69
+          curl -fLsS --retry 3 https://global.download.synology.com/download/Package/spk/SynologyPhotos/1.9.1-10928/SynologyPhotos-x86_64-1.9.1-10928.spk -o "$SPCUDA_TEST_DIR/photos.spk"
+          git clone https://github.com/prt1999/SynoXtract.git "$SPCUDA_TEST_DIR/extractor"
+          git -C "$SPCUDA_TEST_DIR/extractor" checkout 158aa98995282b1da809a83318e26b2fcc878e69
           sudo apt-get update -qq
           sudo apt-get install -y libsodium-dev libmsgpack-cxx-dev
-          g++ -std=c++17 -O2 -DMSGPACK_NO_BOOST /tmp/extractor/main.cpp -lsodium -o /tmp/synoxtract
-          mkdir /tmp/spk /tmp/photos
-          /tmp/synoxtract -i /tmp/photos.spk -d /tmp/spk
-          tar xf /tmp/spk/package.tgz -C /tmp/photos
+          g++ -std=c++17 -O2 -DMSGPACK_NO_BOOST "$SPCUDA_TEST_DIR/extractor"/main.cpp -lsodium -o "$SPCUDA_TEST_DIR/synoxtract"
+          mkdir "$SPCUDA_TEST_DIR/spk" "$SPCUDA_TEST_DIR/photos"
+          "$SPCUDA_TEST_DIR/synoxtract" -i "$SPCUDA_TEST_DIR/photos.spk" -d "$SPCUDA_TEST_DIR/spk"
+          tar xf "$SPCUDA_TEST_DIR/spk"/package.tgz -C "$SPCUDA_TEST_DIR/photos"
       - name: Build compatible native plugin
         run: |
-          GIT_LFS_SKIP_SMUDGE=1 git clone --depth 1 --branch 2021.4 https://github.com/openvinotoolkit/openvino.git /tmp/openvino
-          bash scripts/build_backend.sh /tmp/openvino /tmp/photos/usr/lib
-          LD_LIBRARY_PATH=/tmp/photos/usr/lib ldd -r build/libspcuda_backend.so
+          GIT_LFS_SKIP_SMUDGE=1 git clone --depth 1 --branch 2021.4 https://github.com/openvinotoolkit/openvino.git "$SPCUDA_TEST_DIR/openvino"
+          bash scripts/build_backend.sh "$SPCUDA_TEST_DIR/openvino" "$SPCUDA_TEST_DIR/photos"/usr/lib
+          LD_LIBRARY_PATH="$SPCUDA_TEST_DIR/photos"/usr/lib ldd -r build/libspcuda_backend.so
       - name: Run CUDA model comparison
         run: |
-          python3 -m venv /tmp/worker-venv
-          /tmp/worker-venv/bin/pip install 'numpy==1.26.4'
-          export LD_LIBRARY_PATH=/tmp/photos/usr/lib
-          export SPCUDA_SOCKET=/tmp/spcuda-test/worker.sock SPCUDA_STRICT=1
+          python3 -m venv "$SPCUDA_TEST_DIR/venv"
+          "$SPCUDA_TEST_DIR/venv"/bin/pip install 'numpy==1.26.4'
+          export LD_LIBRARY_PATH="$SPCUDA_TEST_DIR/photos"/usr/lib
+          export SPCUDA_SOCKET="$SPCUDA_TEST_DIR/worker.sock" SPCUDA_STRICT=1
           unset SPCUDA_TEST_CPU
-          mkdir -p /tmp/spcuda-test
+          container="spcuda-hardware-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           docker build -t spcuda-hardware-test backend
-          docker run -d --rm --name spcuda-hardware-test --gpus all --network none -v /tmp/spcuda-test:/tmp/spcuda-test spcuda-hardware-test --socket "$SPCUDA_SOCKET" --gid "$(id -g)"
-          trap 'docker logs spcuda-hardware-test || true; docker stop spcuda-hardware-test || true' EXIT
+          docker run -d --rm --name "$container" --gpus all --network none -v "$SPCUDA_TEST_DIR:/test" spcuda-hardware-test --socket /test/worker.sock --gid "$(id -g)"
+          trap 'docker logs "$container" || true; docker stop "$container" || true' EXIT
           for i in $(seq 1 120); do if [ -S "$SPCUDA_SOCKET" ]; then break; fi; sleep 1; done
           test -S "$SPCUDA_SOCKET"
-          /tmp/worker-venv/bin/python tests/compare_models.py /tmp/photos "$PWD/build/libspcuda_backend.so"
+          "$SPCUDA_TEST_DIR/venv"/bin/python tests/compare_models.py "$SPCUDA_TEST_DIR/photos" "$PWD/build/libspcuda_backend.so"
           nvidia-smi
+      - name: Remove test directory
+        if: always()
+        run: |
+          if [ -n "$SPCUDA_TEST_DIR" ]; then rm -rf -- "$SPCUDA_TEST_DIR"; fi

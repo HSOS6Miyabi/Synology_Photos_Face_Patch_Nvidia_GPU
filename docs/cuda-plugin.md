@@ -1,6 +1,6 @@
 # Architecture and validation
 
-The target Photos 1.9.1-10928 package contains the customized Inference Engine build custom_master_878892e33b28084ac710b9a2d8405df938bf978b, OpenVINO IR v10 models and Intel GPU/CPU plugins. The native plugin uses the legacy 2021.4 plugin interfaces; it does not load a current OpenVINO C++ library into Photos.
+The target Photos 1.9.1-10928 package (DSM 7.2 or newer, x86-64) contains the customized Inference Engine build custom_master_878892e33b28084ac710b9a2d8405df938bf978b, OpenVINO IR v10 models and Intel GPU/CPU plugins. The native plugin uses the legacy 2021.4 plugin interfaces; it does not load a current OpenVINO C++ library into Photos.
 
 ## Inference path
 
@@ -14,6 +14,6 @@ The inference container uses CUDA 12 and cuDNN 9. It requires a DSM-compatible N
 
 ## Verification
 
-The CI release workflow extracts the official SPK temporarily, compiles the plugin against the bundled runtime, verifies ABI compatibility, tests the dispatch adapter, and compares the model outputs from both inference engines. The tests also exercise resized inputs, batched inputs, asynchronous requests, CPU recovery after a worker disconnect, and restoration of the actual package files during uninstall or a failed service restart. The models are not redistributed.
+The release binaries are built with GCC 12 and glibc 2.36. The CI release workflow extracts the official SPK temporarily, compiles the plugin against the bundled runtime, verifies ABI compatibility, tests the dispatch adapter, and compares the model outputs from both inference engines. The tests also exercise resized inputs, batched inputs, asynchronous requests, CPU recovery after a worker disconnect, and restoration of the actual package files during uninstall or a failed service restart. The models are not redistributed.
 
 Hardware testing requires a DSM-compatible NVIDIA driver and a GPU. The worker refuses to report CUDA readiness unless compute operators run on the CUDA provider. CPU-only integration tests do not qualify as hardware validation.
