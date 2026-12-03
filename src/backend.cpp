@@ -338,14 +338,14 @@ void Request::SetBlob(const std::string& name, const IE::Blob::Ptr& blob) {
     auto info = input->second;
     if (info->getPreProcess().getMeanVariant() != IE::MeanVariant::NONE)
         throw std::runtime_error("request mean preprocessing is unsupported");
-    auto destination = allocate(info->getTensorDesc());
-    const bool preprocess = preProcessingRequired(info, blob, destination);
+    const bool preprocess = preProcessingRequired(info, blob, _deviceInputs.at(name));
     if (!preprocess) {
         IE::IInferRequestInternal::SetBlob(name, blob);
         _preProcData.erase(name);
         return;
     }
     // Do not use a previously supplied user buffer as preprocessing output.
+    auto destination = allocate(info->getTensorDesc());
     auto previous = _deviceInputs[name];
     _deviceInputs[name] = destination;
     try {

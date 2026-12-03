@@ -225,6 +225,18 @@ def load_manifest(lib, backup):
         if doc.get("version") != 1 or doc.get("target") != str(lib):
             raise ValueError("backup belongs to a different Photos installation")
         manifest = doc["files"]
+        links = doc.get("links", {})
+        if not isinstance(links, dict) or set(links) - (ALLOWED | {"libinference_engine.so"}):
+            raise ValueError("invalid manifest link table")
+        for name, target in links.items():
+            if not isinstance(target, str) or pathlib.Path(target).name != target:
+                raise ValueError("invalid manifest link target")
+            if (lib / name).resolve(strict=True) != lib / target:
+                raise ValueError("package library link changed: " + name)
+        if "engine_sha256" in doc:
+            engine = (lib / "libinference_engine.so").resolve(strict=True)
+            if file_digest(engine) != doc["engine_sha256"]:
+                raise ValueError("Photos inference engine changed; do not restore across updates")
     else:
         manifest = doc
     if not isinstance(manifest, dict) or not manifest or set(manifest) - ALLOWED:
@@ -248,7 +260,10 @@ def load_manifest(lib, backup):
 
 
 def remove_backup(backup):
-    shutil.rmtree(backup)
+    trash = pathlib.Path(tempfile.mkdtemp(prefix=".spcuda-removed-", dir=str(backup.parent)))
+    os.rename(backup, trash)
+    sync_dir(backup.parent)
+    shutil.rmtree(trash)
     sync_dir(backup.parent)
 
 
@@ -262,7 +277,10 @@ def save_backup(lib, backup, snapshot, changes):
                                        installed=digest(replacement), mode=mode, owner=owner, attrs=attrs)
             if data is not None:
                 atomic(staging / path.name, data, 0o600)
-        doc = dict(version=1, target=str(lib), files=manifest)
+        links = {key[1].name: value.name for key, value in snapshot.items() if isinstance(key, tuple)}
+        engine = lib / links["libinference_engine.so"]
+        doc = dict(version=1, target=str(lib), files=manifest, links=links,
+                   engine_sha256=digest(snapshot[engine][0]))
         atomic(staging / "manifest.json", json.dumps(doc, indent=2).encode(), 0o600)
         if backup.exists() or backup.is_symlink():
             raise ValueError("backup already exists")
@@ -324,6 +342,8 @@ def uninstall(lib, backup, recover=False):
     service("stop")
     # Verify again after the service has stopped.
     try:
+        if load_manifest(lib, backup) != manifest:
+            raise ValueError("backup manifest changed during service stop")
         verify(lib, manifest, "either" if recover else "installed")
         check_backups(backup, manifest)
     except BaseException:

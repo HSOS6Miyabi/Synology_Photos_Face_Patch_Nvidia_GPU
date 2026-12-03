@@ -112,11 +112,17 @@ class API:
 
 
 def models(root):
-    selected = sorted(p for p in root.rglob("*.xml")
-                      if ("openvino" in p.parts or p.name == "cpu_model.xml")
-                      and not p.stem.endswith("_gpu") and p.with_suffix(".bin").is_file())
-    if not selected:
-        raise RuntimeError("no original OpenVINO CPU models found")
+    required = [
+        "concept/detector/cpu_model.xml",
+        "face/detection/openvino/ONet.xml",
+        "face/detection/openvino/PNet.xml",
+        "face/detection/openvino/RNet.xml",
+        "face/feature_extraction/openvino/mobile_face_net.xml",
+    ]
+    selected = [root / name for name in required]
+    missing = [str(p) for p in selected if not p.is_file() or not p.with_suffix(".bin").is_file()]
+    if missing:
+        raise RuntimeError("missing required Photos model(s): " + ", ".join(missing))
     return selected
 
 

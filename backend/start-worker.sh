@@ -41,7 +41,14 @@ for path, mode, group in ((state, 0o755, 0), (run, 0o750, gid)):
     os.chmod(path, mode)
 PY
 docker build -t synophoto-cuda:2 .
+docker run --rm --gpus all --network none --security-opt no-new-privileges \
+  --cap-drop ALL synophoto-cuda:2 --device "$device" --cache-size "$cache" \
+  --gpu-memory-mib "$memory" --check-only
 if docker container inspect synophoto-cuda >/dev/null 2>&1; then
+  image=$(docker inspect -f '{{.Config.Image}}' synophoto-cuda)
+  case "$image" in synophoto-cuda:1|synophoto-cuda:2) ;; *)
+    echo "Container name synophoto-cuda is already in use by another image" >&2; exit 1;;
+  esac
   docker rm -f synophoto-cuda
 fi
 docker run -d --restart unless-stopped --name synophoto-cuda --gpus all \

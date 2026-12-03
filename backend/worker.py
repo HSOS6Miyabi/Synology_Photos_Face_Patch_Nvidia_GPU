@@ -280,10 +280,14 @@ def main():
     ap.add_argument("--gpu-memory-mib", type=int, default=512)
     ap.add_argument("--max-clients", type=int, default=8)
     ap.add_argument("--cpu-test", action="store_true")
+    ap.add_argument("--check-only", action="store_true")
     args = ap.parse_args()
     if not 1 <= args.max_clients <= 32:
         ap.error("max-clients must be between 1 and 32")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    if args.check_only:
+        Backend(args.cpu_test, args.device, args.cache_size, args.gpu_memory_mib)
+        return
     fd = socket_lock(args.socket)
     try:
         clear_stale_socket(args.socket)
