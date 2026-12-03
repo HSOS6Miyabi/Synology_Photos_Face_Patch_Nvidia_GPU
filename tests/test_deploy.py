@@ -27,7 +27,7 @@ class FakeDocker:
     def inspect(self, value):
         return copy.deepcopy(self.containers.get(self.name(value)))
 
-    def ready(self, container, path, token):
+    def ready(self, container, path, token, provider="CUDA"):
         info = self.inspect(container)
         return self.fail != "ready" and info["Config"]["Labels"][TRANSACTION_LABEL] == token
 
@@ -136,6 +136,20 @@ class DeploymentTest(unittest.TestCase):
         self.assertEqual(d.containers[NAME]["Id"], "new")
         self.assertNotIn(PREVIOUS, d.containers)
         self.assertIsNone(read_journal(self.state))
+
+
+    def test_recover_unhealthy_committed_deployment(self):
+        d = FakeDocker(fail="ready")
+        token = "c" * 32
+        d.call("rename", "old", PREVIOUS)
+        d.call("stop", "old")
+        d.call("create", "--label", TRANSACTION_LABEL + "=" + token)
+        d.call("start", "new")
+        write_journal(self.state, dict(version=1, token=token, phase="committed",
+                      old_id="old", old_running=True, old_gid=os.getgid(), old_mode=0o750,
+                      candidate_id="new"))
+        recover(d, self.state)
+        self.assert_restored(d)
 
 
 if __name__ == "__main__":

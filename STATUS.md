@@ -13,7 +13,7 @@ Target: Synology Photos 1.9.1-10928 on DSM 7.2+ x86-64.
 | Worker protocol, bounded sessions and tensor validation | Implemented | Automated protocol/cache/concurrency and aggregate tensor-size tests in release workflow |
 | Runtime CPU recovery and reconnection | Implemented | Disconnect and offline-start recovery integration tests in release workflow |
 | Install, uninstall and rollback | Implemented | Official package file transaction, interrupted installation recovery, service state simulation and corruption checks in release workflow; DSM service integration pending |
-| CUDA container deployment | Implemented | Container build, CPU-mode integration and deployment journal recovery tests; NVIDIA driver and container toolkit on target DSM pending |
+| CUDA container deployment | Implemented | Container build, CPU-mode integration, real Docker replacement and deployment journal recovery tests; NVIDIA driver and container toolkit on target DSM pending |
 | GitHub release packaging | Implemented | CI |
 | Full DSM photo indexing and recognition | Integration pending | Physical DSM system required |
 

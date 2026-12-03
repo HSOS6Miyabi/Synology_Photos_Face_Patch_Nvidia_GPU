@@ -12,6 +12,7 @@ import math
 import os
 from pathlib import Path
 import socket
+import signal
 import stat
 import struct
 import tempfile
@@ -356,6 +357,9 @@ def main():
     if not 1 <= args.max_clients <= 32:
         ap.error("max-clients must be between 1 and 32")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    def shutdown(_signal, _frame):
+        raise SystemExit(0)
+    signal.signal(signal.SIGTERM, shutdown)
     if args.check_only:
         Backend(args.cpu_test, args.device, args.cache_size, args.gpu_memory_mib, args.instance_id)
         return

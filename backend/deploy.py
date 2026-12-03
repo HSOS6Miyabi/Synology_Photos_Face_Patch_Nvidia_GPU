@@ -166,7 +166,7 @@ def transaction_owner(info, token):
     return bool(info and (info["Config"].get("Labels") or {}).get(TRANSACTION_LABEL) == token)
 
 
-def recover(docker, state):
+def recover(docker, state, provider="CUDA"):
     doc = read_journal(state)
     if doc is None:
         return
@@ -179,12 +179,21 @@ def recover(docker, state):
     if current and not is_candidate and current["Id"] != old_id:
         raise RuntimeError("unexpected current container; manual inspection required")
     if doc["phase"] == "committed":
-        if not is_candidate or current["Id"] != doc["candidate_id"]:
+        if current and (not is_candidate or current["Id"] != doc["candidate_id"]):
             raise RuntimeError("committed worker container changed; manual inspection required")
-        if previous:
+        if not previous:
+            # Cleanup already finished; a subsequently stopped/removed worker
+            # can be recreated by the next deployment.
+            delete_journal(state)
+            return
+        if current and docker.ready(current["Id"], state / "run" / "worker.sock", doc["token"], provider):
             docker.call("rm", previous["Id"])
-        delete_journal(state)
-        return
+            delete_journal(state)
+            return
+        # The old container still exists. Recover it if the committed
+        # replacement is no longer healthy (e.g. after a host restart).
+        doc["phase"] = "replacing"
+        write_journal(state, doc)
     # An uncommitted replacement is rolled back, including a create/rename
     # command that succeeded before its caller received the result.
     if old_id and not previous and (not current or current["Id"] != old_id):
@@ -212,9 +221,9 @@ def recover(docker, state):
     delete_journal(state)
 
 
-def deploy(docker, state, gid, device, cache, memory, ready_timeout=120):
+def deploy(docker, state, gid, device, cache, memory, ready_timeout=120, provider="CUDA"):
     directory = state / "run"
-    recover(docker, state)
+    recover(docker, state, provider)
     old, previous = docker.inspect(NAME), docker.inspect(PREVIOUS)
     if previous is not None:
         raise RuntimeError("untracked previous worker; inspect " + PREVIOUS + " before retrying")
@@ -254,7 +263,7 @@ def deploy(docker, state, gid, device, cache, memory, ready_timeout=120):
         docker.call("start", candidate)
         deadline = time.monotonic() + ready_timeout
         while time.monotonic() < deadline:
-            if docker.ready(candidate, directory / "worker.sock", token):
+            if docker.ready(candidate, directory / "worker.sock", token, provider):
                 break
             time.sleep(1)
         else:
@@ -262,9 +271,12 @@ def deploy(docker, state, gid, device, cache, memory, ready_timeout=120):
         doc.update(phase="committed", candidate_id=candidate)
         write_journal(state, doc)
     except BaseException:
-        recover(docker, state)
+        recover(docker, state, provider)
         raise
-    recover(docker, state)
+    recover(docker, state, provider)
+    current = docker.inspect(NAME)
+    if not current or current["Id"] != candidate:
+        raise RuntimeError("replacement became unavailable and the previous worker was restored")
     print("CUDA worker ready", flush=True)
 
 

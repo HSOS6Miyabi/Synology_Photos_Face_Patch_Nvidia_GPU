@@ -92,6 +92,7 @@ jobs:
           fi
           cat /tmp/no-gpu.log
           grep -E 'NVIDIA CUDA driver library is unavailable|NVIDIA CUDA driver initialization failed|NVIDIA CUDA device enumeration failed|NVIDIA CUDA device [0-9]+ unavailable' /tmp/no-gpu.log
+          sudo python3 tests/deploy_integration.py
       - name: Package
         run: |
           mkdir -p dist/stage/docs dist/stage/backend
