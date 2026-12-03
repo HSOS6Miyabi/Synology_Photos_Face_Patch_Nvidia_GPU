@@ -18,13 +18,27 @@ static void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
 
-static std::map<std::string, std::vector<float>> infer(IE::ExecutableNetwork& net) {
+static float sample(size_t i) {
+    return static_cast<float>(i % 19) / 19 - 0.5f;
+}
+
+static std::map<std::string, std::vector<float>> infer(IE::ExecutableNetwork& net, bool swap_rgb = false) {
     auto request = net.CreateInferRequest();
     for (const auto& item : net.GetInputsInfo()) {
         auto blob = request.GetBlob(item.first);
         auto memory = blob->buffer();
         auto data = memory.as<float*>();
-        for (size_t i = 0; i < blob->size(); ++i) data[i] = static_cast<float>(i % 19) / 19 - 0.5f;
+        const auto dims = blob->getTensorDesc().getDims();
+        if (swap_rgb) {
+            require(dims.size() == 4 && dims[1] == 3, "expected NCHW RGB tensor");
+            const size_t plane = dims[2] * dims[3];
+            for (size_t n=0; n<dims[0]; ++n)
+                for (size_t c=0; c<3; ++c)
+                    for (size_t i=0; i<plane; ++i)
+                        data[(n*3+c)*plane+i] = sample((n*3+2-c)*plane+i);
+        } else {
+            for (size_t i=0; i<blob->size(); ++i) data[i] = sample(i);
+        }
     }
     request.Infer();
     std::map<std::string, std::vector<float>> outputs;
@@ -43,9 +57,13 @@ static void parity(IE::ExecutableNetwork& net, const std::map<std::string, std::
     for (const auto& item : expected) {
         const auto& values = actual.at(item.first);
         require(values.size() == item.second.size(), "output size mismatch");
-        for (size_t i=0; i<values.size(); ++i)
-            require(std::isfinite(values[i]) && std::abs(values[i]-item.second[i]) <= 0.003f + 0.015f*std::abs(item.second[i]),
-                    "real ABI output mismatch");
+        for (size_t i=0; i<values.size(); ++i) {
+            if (!std::isfinite(values[i]) || std::abs(values[i]-item.second[i]) > 0.003f + 0.015f*std::abs(item.second[i])) {
+                std::cerr << "output " << item.first << " index " << i << " actual " << values[i]
+                          << " expected " << item.second[i] << '\n';
+                throw std::runtime_error("real ABI output mismatch");
+            }
+        }
     }
 }
 
@@ -65,6 +83,7 @@ int main(int argc, char** argv) {
         setenv("SPCUDA_STRICT", "1", 1);
         setenv("SPCUDA_SOCKET", argv[4], 1);
         {
+            std::cout << "Testing unmodified tensor input\n" << std::flush;
             auto network = load(&core, model, "CPU", {});
             parity(network, expected);
             require(network.GetMetric("SPCUDA_EXECUTION_DEVICE").as<std::string>() == "CPU_TEST",
@@ -79,26 +98,30 @@ int main(int argc, char** argv) {
                 item.second->getPreProcess().setColorFormat(IE::ColorFormat::RGB);
             }
             for (auto& item : rgb.getOutputsInfo()) item.second->setPrecision(IE::Precision::FP32);
-            auto cpu_rgb = core.LoadNetwork(rgb, "CPU", {{"ENFORCE_BF16", "NO"}});
-            auto expected_rgb = infer(cpu_rgb);
+            std::cout << "Testing explicit planar RGB to BGR reference\n" << std::flush;
+            auto expected_rgb = infer(reference, true);
             auto network = load(&core, rgb, "CPU", {});
             parity(network, expected_rgb);
             auto request = network.CreateInferRequest();
             for (const auto& item : network.GetInputsInfo()) {
                 auto blob = request.GetBlob(item.first);
-                auto data = blob->buffer().as<float*>();
-                for (size_t i = 0; i < blob->size(); ++i) data[i] = static_cast<float>(i % 19) / 19 - 0.5f;
+                auto memory = blob->buffer();
+                auto data = memory.as<float*>();
+                for (size_t i=0; i<blob->size(); ++i) data[i] = sample(i);
             }
+            std::cout << "Testing repeated RGB inference\n" << std::flush;
             for (int round=0; round<2; ++round) {
                 request.Infer();
                 for (const auto& item : expected_rgb) {
                     auto blob = request.GetBlob(item.first);
-                    auto data = blob->cbuffer().as<const float*>();
+                    auto memory = blob->cbuffer();
+                    auto data = memory.as<const float*>();
                     for (size_t i=0; i<item.second.size(); ++i)
                         require(std::abs(data[i]-item.second[i]) <= 0.003f+0.015f*std::abs(item.second[i]),
                                 "repeated RGB preprocessing mismatch");
                 }
             }
+            std::cout << "Testing RGB input during worker outage\n" << std::flush;
             unsetenv("SPCUDA_STRICT");
             setenv("SPCUDA_SOCKET", (std::string(argv[4]) + ".missing").c_str(), 1);
             parity(network, expected_rgb);
