@@ -4,7 +4,8 @@ Target: Synology Photos 1.9.1-10928 on DSM 7.2+ x86-64.
 
 | Component | Implementation | Verification |
 |---|---|---|
-| ELF adapter and device selection | Implemented | Unit tests and official SPK |
+| ELF adapter and device selection | Implemented | Unit tests, real Inference Engine bridge ABI test and official SPK |
+| Package compatibility validation | Implemented | Official package hashes; modified model rejection test |
 | Legacy Inference Engine plugin | Implemented | Official runtime integration in CI |
 | IR v10 to ONNX conversion | Implemented | Five original neural networks, numerical comparison in CI |
 | Synchronous, asynchronous and resized/batched inference | Implemented | Official runtime integration in CI, CPU test mode |

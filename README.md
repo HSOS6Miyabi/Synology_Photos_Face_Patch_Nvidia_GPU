@@ -4,7 +4,7 @@ A native compatibility plugin and local CUDA inference service for Synology Phot
 
 ## Requirements
 
-- DSM 7.2 or newer, x86-64 and Synology Photos 1.9.1-10928. Other package versions need ABI and model validation.
+- DSM 7.2 or newer, x86-64 and Synology Photos 1.9.1-10928. The release includes a compatibility manifest containing hashes of the original tested libraries and models. Install and check reject modified or unverified package files.
 - A working NVIDIA driver for the DSM kernel and NVIDIA Container Toolkit (Docker GPU access).
 - A CUDA 12-compatible GPU and driver, sufficient VRAM, Python 3.8+ and root access.
 - A backup of the Photos configuration and database.
@@ -20,7 +20,7 @@ sudo python3 install.py install --service-user SynologyPhotos
 sudo python3 install.py status
 ```
 
-The first command checks actual CUDA access and starts a local inference container with the specified GPU index. Optional third and fourth arguments configure the number of cached sessions (default 6) and the CUDA allocator memory limit per session in MiB (default 512). The allocator limit does not include all CUDA runtime allocations. For GPUs with limited VRAM, reduce the cache size. The second executes the original models on the CUDA worker under the service account and compares their outputs against the original FP32 CPU engine before any package files are modified. Installation backs up original libraries and registry, preserves symlinks and file permissions, and restarts Photos. No external server receives photos or model tensors. The container has no network access.
+The first command checks actual CUDA access and starts a local inference container with the specified GPU index. Optional third and fourth arguments configure the number of cached sessions (default 6) and the CUDA allocator memory limit per session in MiB (default 512). The allocator limit does not include all CUDA runtime allocations. For GPUs with limited VRAM, reduce the cache size. The second executes the original models on the CUDA worker under the service account and compares their outputs against the original FP32 CPU engine before any package files are modified. Installation backs up original libraries and registry, preserves symlinks, permissions and the initial running/stopped state of Photos, and uses the DSM package manager to control the service. No external server receives photos or model tensors. The container has no network access.
 
 Use `docker logs synophoto-cuda` and `nvidia-smi` to verify actual inference activity. If the worker is temporarily unavailable, a compatible loaded model uses the original CPU engine and periodically retries the worker. Unsupported models use the original CPU engine. The worker peer must be root-owned outside CPU test mode. System logs identify CPU fallback. The worker uses a persistent host socket directory and can be restarted without replacing the patched libraries. Model sessions are cached by content, active sessions cannot be evicted, and connections are closed after each request. Unsupported buffer layouts or inference errors are handled by the original CPU engine.
 

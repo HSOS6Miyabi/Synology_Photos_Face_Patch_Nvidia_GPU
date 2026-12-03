@@ -30,6 +30,7 @@ jobs:
           mkdir /tmp/spk /tmp/photos
           /tmp/synoxtract -i /tmp/photos.spk -d /tmp/spk
           tar xf /tmp/spk/package.tgz -C /tmp/photos
+          python3 compatibility.py /tmp/photos compatibility.json
       - name: Build compatible native plugin
         run: |
           GIT_LFS_SKIP_SMUDGE=1 git clone --depth 1 --branch 2021.4 https://github.com/openvinotoolkit/openvino.git /tmp/openvino
@@ -85,7 +86,7 @@ jobs:
       - name: Package
         run: |
           mkdir -p dist/stage/docs dist/stage/backend
-          cp build/libspcuda.so build/libspcuda_backend.so install.py patch.py probe.py README.md STATUS.md LICENSE dist/stage/
+          cp build/libspcuda.so build/libspcuda_backend.so install.py patch.py probe.py compatibility.py compatibility.json README.md STATUS.md LICENSE dist/stage/
           cp docs/cuda-plugin.md dist/stage/docs/
           cp backend/{Dockerfile,requirements.txt,worker.py,ir_onnx.py,start-worker.sh} dist/stage/backend/
           tar -C dist/stage -czf dist/synology-photos-cuda-x86_64.tar.gz .

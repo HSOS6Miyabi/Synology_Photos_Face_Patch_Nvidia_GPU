@@ -9,6 +9,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import install
+from compatibility import fingerprint
+import json
 
 
 def rejects(callback, error):
@@ -31,7 +33,7 @@ def main():
     # Exercise preservation of ordinary Linux extended attributes.
     os.setxattr(model, "user.spcuda_test", b"preserved")
     metadata = {name: install.metadata(lib / name) for name in originals}
-    args = argparse.Namespace(plugin=plugin, shim=shim, service_user=None)
+    args = argparse.Namespace(plugin=plugin, shim=shim, service_user=None, compatibility=None)
 
     def restored():
         for name, data in originals.items():
@@ -44,7 +46,9 @@ def main():
 
     with tempfile.TemporaryDirectory() as temp:
         backup = Path(temp) / "backup"
-        with patch.object(install, "preflight"), patch.object(install, "service") as service:
+        args.compatibility = Path(temp) / "compatibility.json"
+        args.compatibility.write_text(json.dumps(fingerprint(root)))
+        with patch.object(install, "preflight"), patch.object(install, "service_running", return_value=True), patch.object(install, "service") as service:
             install.install(args, root, lib, backup)
             manifest = install.load_manifest(lib, backup)
             install.verify(lib, manifest, "installed")
@@ -55,7 +59,7 @@ def main():
         restored()
         print("PASS official package install, uninstall and metadata preservation")
 
-        with patch.object(install, "preflight"), patch.object(install, "service") as service:
+        with patch.object(install, "preflight"), patch.object(install, "service_running", return_value=True), patch.object(install, "service") as service:
             service.side_effect = [None, RuntimeError("restart failed"), None, None]
             rejects(lambda: install.install(args, root, lib, backup), RuntimeError)
         assert not backup.exists()
@@ -64,7 +68,7 @@ def main():
 
         def update_during_preflight(*args):
             model.write_bytes(originals[model.name] + b"changed")
-        with patch.object(install, "preflight", side_effect=update_during_preflight), patch.object(install, "service") as service:
+        with patch.object(install, "preflight", side_effect=update_during_preflight), patch.object(install, "service_running", return_value=True), patch.object(install, "service") as service:
             rejects(lambda: install.install(args, root, lib, backup), ValueError)
             assert model.read_bytes() == originals[model.name] + b"changed"
             assert not (lib / install.LIBRARY).exists()
@@ -83,36 +87,56 @@ def main():
         install.atomic(first, changes[first], info["mode"], tuple(info["owner"]), info["attrs"])
         install.verify(lib, manifest, "either")
         rejects(lambda: install.verify(lib, manifest, "installed"), ValueError)
-        with patch.object(install, "service") as service:
+        with patch.object(install, "service_running", return_value=True), patch.object(install, "service") as service:
             install.uninstall(lib, backup, recover=True)
             assert [c.args[0] for c in service.call_args_list] == ["stop", "start"]
         assert not backup.exists()
         restored()
         print("PASS recover interrupted file transaction")
 
-        with patch.object(install, "preflight"), patch.object(install, "service"):
+        with patch.object(install, "preflight"), patch.object(install, "service_running", return_value=True), patch.object(install, "service"):
             install.install(args, root, lib, backup)
         manifest = install.load_manifest(lib, backup)
         backed = backup / model.name
         data = backed.read_bytes()
         backed.write_bytes(data + b"corruption")
-        with patch.object(install, "service") as service:
+        with patch.object(install, "service_running", return_value=True), patch.object(install, "service") as service:
             rejects(lambda: install.uninstall(lib, backup, recover=True), ValueError)
             service.assert_not_called()
             install.verify(lib, manifest, "installed")
         backed.write_bytes(data)
         installed = model.read_bytes()
         model.write_bytes(installed + b"external update")
-        with patch.object(install, "service") as service:
+        with patch.object(install, "service_running", return_value=True), patch.object(install, "service") as service:
             rejects(lambda: install.uninstall(lib, backup, recover=True), ValueError)
             service.assert_not_called()
             assert model.read_bytes() == installed + b"external update"
         model.write_bytes(installed)
-        with patch.object(install, "service"):
+        with patch.object(install, "service_running", return_value=True), patch.object(install, "service"):
             install.uninstall(lib, backup, recover=True)
         assert not backup.exists()
         restored()
         print("PASS reject corrupted backups and externally changed files")
+
+        with patch.object(install, "preflight"), patch.object(install, "service_running", return_value=False), patch.object(install, "service") as service:
+            install.install(args, root, lib, backup)
+            install.uninstall(lib, backup)
+            assert [c.args[0] for c in service.call_args_list] == ["stop", "stop"]
+        restored()
+        print("PASS preserve intentionally stopped Photos service")
+
+        model_xml = root / "models/face/detection/openvino/PNet.xml"
+        old = model_xml.read_bytes()
+        try:
+            model_xml.write_bytes(old + b"changed")
+            with patch.object(install, "preflight") as preflight, patch.object(install, "service") as service:
+                rejects(lambda: install.install(args, root, lib, backup), ValueError)
+                preflight.assert_not_called()
+                service.assert_not_called()
+        finally:
+            model_xml.write_bytes(old)
+        assert not backup.exists()
+        print("PASS reject unverified package model before preflight")
 
 
 if __name__ == "__main__":

@@ -15,9 +15,11 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 
 from patch import ELF, IE_LOAD, CUDA_LOAD, platform_patch, model_patch
+from compatibility import verify_compatibility
 
 BASE = pathlib.Path(__file__).resolve().parent
 STATE = pathlib.Path("/var/lib/synophoto-cuda")
@@ -171,8 +173,31 @@ def preflight(root, lib, plugin, user):
         subprocess.run(cmd, env=env, check=True, timeout=600)
 
 
+SYNOPKG = "/usr/syno/bin/synopkg"
+
+
+def service_running():
+    result = subprocess.run([SYNOPKG, "status", "SynologyPhotos"],
+                            capture_output=True, text=True, timeout=30)
+    if result.returncode == 0:
+        return True
+    if result.returncode in (3, 17):
+        return False
+    raise RuntimeError("unknown Photos package state (%d): %s" %
+                       (result.returncode, (result.stdout + result.stderr).strip()))
+
+
 def service(action):
-    subprocess.run(["synopkgctl", action, "SynologyPhotos"], check=True, timeout=180)
+    desired = action == "start"
+    if service_running() == desired:
+        return
+    subprocess.run([SYNOPKG, action, "SynologyPhotos"], check=True, timeout=180)
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline:
+        if service_running() == desired:
+            return
+        time.sleep(1)
+    raise RuntimeError("Photos did not reach requested service state: " + action)
 
 
 def file_digest(path):
@@ -211,7 +236,7 @@ def restore(lib, backup, manifest):
                    tuple(item["owner"]), item.get("attrs"))
 
 
-def load_manifest(lib, backup):
+def manifest_document(backup):
     if backup.is_symlink() or (backup / "manifest.json").is_symlink():
         raise ValueError("unsafe backup path")
     info = backup.stat()
@@ -221,7 +246,18 @@ def load_manifest(lib, backup):
     if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
         raise ValueError("manifest must be a private root-owned file")
     doc = json.loads((backup / "manifest.json").read_text())
+    if not isinstance(doc, dict):
+        raise ValueError("invalid manifest document")
+    return doc
+
+
+def load_manifest(lib, backup):
+    doc = manifest_document(backup)
     if "files" in doc:
+        if doc.get("phase", "installed") not in ("installing", "installed", "restoring"):
+            raise ValueError("invalid transaction phase")
+        if not isinstance(doc.get("was_running", True), bool):
+            raise ValueError("invalid saved service state")
         if doc.get("version") != 1 or doc.get("target") != str(lib):
             raise ValueError("backup belongs to a different Photos installation")
         manifest = doc["files"]
@@ -267,7 +303,15 @@ def remove_backup(backup):
     sync_dir(backup.parent)
 
 
-def save_backup(lib, backup, snapshot, changes):
+def update_transaction(backup, phase, running):
+    doc = manifest_document(backup)
+    if "files" not in doc:
+        raise ValueError("legacy backup requires its original installer")
+    doc["phase"], doc["was_running"] = phase, running
+    atomic(backup / "manifest.json", json.dumps(doc, indent=2).encode(), 0o600)
+
+
+def save_backup(lib, backup, snapshot, changes, running=True):
     staging = pathlib.Path(tempfile.mkdtemp(prefix=".spcuda-backup-", dir=str(backup.parent)))
     manifest = {}
     try:
@@ -280,7 +324,8 @@ def save_backup(lib, backup, snapshot, changes):
         links = {key[1].name: value.name for key, value in snapshot.items() if isinstance(key, tuple)}
         engine = lib / links["libinference_engine.so"]
         doc = dict(version=1, target=str(lib), files=manifest, links=links,
-                   engine_sha256=digest(snapshot[engine][0]))
+                   engine_sha256=digest(snapshot[engine][0]), phase="installing",
+                   was_running=running)
         atomic(staging / "manifest.json", json.dumps(doc, indent=2).encode(), 0o600)
         if backup.exists() or backup.is_symlink():
             raise ValueError("backup already exists")
@@ -296,6 +341,8 @@ def install(args, root, lib, backup):
     if backup.exists() or backup.is_symlink():
         raise ValueError("backup already exists; use status, uninstall or recover first")
     plugin, shim = args.plugin.resolve(), args.shim.resolve()
+    compatibility = args.compatibility.resolve(strict=True)
+    verify_compatibility(root, compatibility)
     snapshot = {}
     changes = prepare(lib, plugin, shim, snapshot)
     print("ABI check passed; testing original models on CUDA", flush=True)
@@ -305,12 +352,14 @@ def install(args, root, lib, backup):
         candidate.write_bytes(changes[lib / PLUGIN])
         preflight(root, lib, candidate, args.service_user)
     backup.parent.mkdir(parents=True, exist_ok=True)
-    manifest = save_backup(lib, backup, snapshot, changes)
+    running = service_running()
+    manifest = save_backup(lib, backup, snapshot, changes, running)
     stopped = False
     modified = False
     try:
         service("stop")
         stopped = True
+        verify_compatibility(root, compatibility)
         current = {}
         if prepare(lib, plugin, shim, current) != changes or current != snapshot:
             raise ValueError("Photos files or installation payload changed during preflight")
@@ -322,7 +371,9 @@ def install(args, root, lib, backup):
         verify(lib, manifest, "installed")
         if load_manifest(lib, backup) != manifest:
             raise ValueError("installation manifest changed")
-        service("start")
+        if running:
+            service("start")
+        update_transaction(backup, "installed", running)
     except BaseException:
         if modified:
             service("stop")
@@ -333,7 +384,8 @@ def install(args, root, lib, backup):
             verify(lib, manifest, "original")
         # Retain the journal if stopping, restoration or starting the service fails.
         if stopped:
-            service("start")
+            if running:
+                service("start")
             remove_backup(backup)
         raise
     print("CUDA adapter installed; inspect system logs for CUDA network loads")
@@ -343,6 +395,12 @@ def uninstall(lib, backup, recover=False):
     manifest = load_manifest(lib, backup)
     verify(lib, manifest, "either" if recover else "installed")
     check_backups(backup, manifest)
+    doc = manifest_document(backup)
+    # Recovery of an interrupted transaction uses its saved service state.
+    # A deliberate uninstall preserves the current state instead.
+    running = doc.get("was_running", True) if recover and doc.get("phase") in ("installing", "restoring") else service_running()
+    if "files" in doc:
+        update_transaction(backup, "restoring", running)
     service("stop")
     # Verify again after the service has stopped.
     try:
@@ -351,11 +409,13 @@ def uninstall(lib, backup, recover=False):
         verify(lib, manifest, "either" if recover else "installed")
         check_backups(backup, manifest)
     except BaseException:
-        service("start")
+        if running:
+            service("start")
         raise
     restore(lib, backup, manifest)
     verify(lib, manifest, "original")
-    service("start")
+    if running:
+        service("start")
     remove_backup(backup)
     print("Original Photos files restored")
 
@@ -379,6 +439,7 @@ def main():
     ap.add_argument("--backup", type=pathlib.Path, default=STATE / "backup")
     ap.add_argument("--plugin", type=pathlib.Path, default=BASE / PLUGIN)
     ap.add_argument("--shim", type=pathlib.Path, default=BASE / LIBRARY)
+    ap.add_argument("--compatibility", type=pathlib.Path, default=BASE / "compatibility.json")
     ap.add_argument("--service-user", default=None, help="DSM account used by the Photos worker")
     args = ap.parse_args()
     root = args.root.resolve(strict=True)
@@ -395,6 +456,7 @@ def main():
             args.service_user = "SynologyPhotos"
         pwd.getpwnam(args.service_user)
     if args.action == "check":
+        verify_compatibility(root, args.compatibility)
         prepare(lib, args.plugin.resolve(), args.shim.resolve())
         preflight(root, lib, args.plugin.resolve(), args.service_user)
         return
@@ -403,6 +465,10 @@ def main():
             print("Not installed")
             return
         manifest = load_manifest(lib, backup)
+        if manifest_document(backup).get("phase", "installed") != "installed":
+            verify(lib, manifest, "either")
+            print("Installation incomplete or restoration pending; run recover")
+            return
         try:
             verify(lib, manifest, "installed")
         except ValueError:
