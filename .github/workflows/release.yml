@@ -93,7 +93,7 @@ jobs:
           mkdir -p dist/stage/docs dist/stage/backend
           cp build/libspcuda.so build/libspcuda_backend.so install.py patch.py probe.py compatibility.py compatibility.json README.md STATUS.md LICENSE dist/stage/
           cp docs/cuda-plugin.md dist/stage/docs/
-          cp backend/{Dockerfile,requirements.txt,worker.py,ir_onnx.py,start-worker.sh} dist/stage/backend/
+          cp backend/{Dockerfile,requirements.txt,worker.py,ir_onnx.py,start-worker.sh,deploy.py} dist/stage/backend/
           tar -C dist/stage -czf dist/synology-photos-cuda-x86_64.tar.gz .
           (cd dist && sha256sum synology-photos-cuda-x86_64.tar.gz > SHA256SUMS)
       - uses: actions/upload-artifact@v4
