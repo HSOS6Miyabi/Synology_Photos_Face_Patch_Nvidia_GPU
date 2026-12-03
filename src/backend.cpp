@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include <cstdint>
+#include <limits>
+#include <algorithm>
+#include <chrono>
 #include <inference_engine.hpp>
 #include <cpp_interfaces/interface/ie_iplugin_internal.hpp>
 #include <cpp_interfaces/impl/ie_executable_network_thread_safe_default.hpp>
@@ -67,7 +70,7 @@ class Socket {
 public:
     Socket() {
         const char* path = std::getenv("SPCUDA_SOCKET");
-        if (!path) path = "/var/run/synophoto-cuda/worker.sock";
+        if (!path) path = "/var/lib/synophoto-cuda/run/worker.sock";
         sockaddr_un address{};
         address.sun_family = AF_UNIX;
         if (std::strlen(path) >= sizeof(address.sun_path)) throw std::runtime_error("socket path too long");
@@ -92,22 +95,32 @@ public:
     }
     void send_frame(const std::string& s) { send_frame(s.data(), s.size()); }
     void send_frame(const Bytes& b) { send_frame(b.data(), b.size()); }
-    Bytes recv_frame() {
+    Bytes recv_frame(size_t limit = MaxFrame) {
         uint32_t size;
         transfer(&size, sizeof(size), false);
-        if (size > MaxFrame) throw std::runtime_error("frame too large");
+        if (size > limit) throw std::runtime_error("frame too large");
         Bytes b(size);
         transfer(b.data(), b.size(), false);
         return b;
     }
     void status() {
-        auto b = recv_frame();
+        auto b = recv_frame(4096);
         if (!b.empty()) throw std::runtime_error(std::string(b.begin(), b.end()));
     }
-    void names(const Strings& names) {
-        uint32_t n = names.size();
+    template<class Map>
+    void descriptors(const Map& tensors) {
+        if (tensors.empty() || tensors.size() > 64)
+            throw std::runtime_error("invalid tensor count");
+        uint32_t n = tensors.size();
         send_frame(&n, sizeof(n));
-        for (const auto& name : names) send_frame(name);
+        for (const auto& item : tensors) {
+            if (item.first.empty() || item.first.size() > 4096)
+                throw std::runtime_error("invalid tensor name");
+            send_frame(item.first);
+            const auto& dims = item.second->getTensorDesc().getDims();
+            std::vector<uint64_t> shape(dims.begin(), dims.end());
+            send_frame(shape.data(), shape.size() * sizeof(uint64_t));
+        }
     }
 };
 
@@ -118,12 +131,48 @@ static Strings names(const Map& map) {
     return result;
 }
 
-static void check_tensor(const IE::TensorDesc& desc) {
-    if (desc.getPrecision() != IE::Precision::FP32) throw std::runtime_error("CUDA adapter requires FP32 Photos buffers");
+static size_t check_tensor(const IE::TensorDesc& desc) {
+    if (desc.getPrecision() != IE::Precision::FP32)
+        throw std::runtime_error("CUDA adapter requires FP32 Photos buffers");
     auto layout = desc.getLayout();
     if (layout != IE::Layout::NCHW && layout != IE::Layout::NC && layout != IE::Layout::C &&
         layout != IE::Layout::CHW && layout != IE::Layout::SCALAR && layout != IE::Layout::BLOCKED)
         throw std::runtime_error("unsupported Photos tensor layout");
+    const auto& dims = desc.getDims();
+    const auto& block = desc.getBlockingDesc();
+    if (dims.size() > 8)
+        throw std::runtime_error("tensor rank exceeds protocol limit");
+    // The worker consumes dense, row-major FP32 tensors. A blocked layout
+    // is accepted only when it describes exactly that memory representation.
+    if (layout != IE::Layout::SCALAR) {
+        if (block.getBlockDims() != dims || block.getOrder().size() != dims.size() ||
+            block.getStrides().size() != dims.size() || block.getOffsetPadding() != 0 ||
+            std::any_of(block.getOffsetPaddingToData().begin(), block.getOffsetPaddingToData().end(),
+                        [](size_t x) { return x != 0; }))
+            throw std::runtime_error("non-contiguous Photos tensor");
+        size_t stride = 1;
+        for (size_t i = dims.size(); i > 0; --i) {
+            size_t k = i - 1;
+            if (!dims[k] || block.getOrder()[k] != k ||
+                (dims[k] > 1 && block.getStrides()[k] != stride) ||
+                dims[k] > MaxFrame / sizeof(float) / stride)
+                throw std::runtime_error("invalid Photos tensor dimensions or strides");
+            stride *= dims[k];
+        }
+        return stride * sizeof(float);
+    }
+    if (!dims.empty() && (dims.size() != 1 || dims.front() != 1))
+        throw std::runtime_error("invalid scalar tensor");
+    return sizeof(float);
+}
+
+static IE::MemoryBlob::Ptr checked_blob(const IE::Blob::Ptr& blob, const IE::TensorDesc& expected) {
+    auto mem = IE::as<IE::MemoryBlob>(blob);
+    if (!mem || mem->getTensorDesc().getDims() != expected.getDims() ||
+        check_tensor(mem->getTensorDesc()) != check_tensor(expected) ||
+        mem->byteSize() != check_tensor(expected))
+        throw std::runtime_error("Photos tensor buffer does not match the model");
+    return mem;
 }
 
 static IE::Blob::Ptr allocate(const IE::TensorDesc& desc) {
@@ -139,6 +188,8 @@ class Request final : public IE::IInferRequestInternal {
     std::shared_ptr<Executable> executable_;
 public:
     Request(const IE::InputsDataMap& in, const IE::OutputsDataMap& out, std::shared_ptr<Executable> exe);
+    void SetBlob(const std::string& name, const IE::Blob::Ptr& blob) override;
+    void SetBlob(const std::string& name, const IE::Blob::Ptr& blob, const IE::PreProcessInfo& info) override;
     void InferImpl() override;
     std::map<std::string, IE::InferenceEngineProfileInfo> GetPerformanceCounts() const override { return {}; }
 };
@@ -147,25 +198,38 @@ class Executable final : public IE::ExecutableNetworkThreadSafeDefault {
     ModelFiles files_;
     Strings inputs_, outputs_;
     std::mutex mutex_;
-    std::unique_ptr<Socket> socket_;
+    Bytes key_;
+    std::chrono::steady_clock::time_point retry_after_{};
     std::unique_ptr<IE::Core> cpu_core_;
     std::unique_ptr<IE::ExecutableNetwork> cpu_;
     IE::InputsDataMap input_info_;
     IE::OutputsDataMap output_info_;
     std::string name_;
 
-    void connect_worker() {
+    std::unique_ptr<Socket> connect_worker() {
         auto socket = std::make_unique<Socket>();
-        socket->send_frame(std::string("SPCUDA1"));
-        socket->send_frame(file_bytes(files_.xml));
-        socket->send_frame(file_bytes(files_.bin));
-        socket->names(inputs_); socket->names(outputs_);
+        socket->send_frame(std::string("SPCUDA2"));
+        socket->send_frame(key_);
+        auto decision = socket->recv_frame(1);
+        if (decision == Bytes{'M'}) {
+            socket->send_frame(file_bytes(files_.xml));
+            socket->send_frame(file_bytes(files_.bin));
+        } else if (decision != Bytes{'H'}) {
+            throw std::runtime_error("incompatible CUDA worker protocol");
+        }
         socket->status();
-        auto provider = socket->recv_frame();
+        auto key = socket->recv_frame(32);
+        if (key.size() != 32 || (!key_.empty() && key != key_))
+            throw std::runtime_error("worker returned an invalid model key");
+        auto provider = socket->recv_frame(8);
         auto mode = std::string(provider.begin(), provider.end());
         if (mode != "CUDA" && !(setting("SPCUDA_TEST_CPU") && mode == "CPU"))
             throw std::runtime_error("worker is not using CUDA");
-        socket_ = std::move(socket);
+        socket->descriptors(input_info_);
+        socket->descriptors(output_info_);
+        socket->status();
+        key_ = std::move(key);
+        return socket;
     }
 
     void cpu_fallback(const IE::BlobMap& inputs, const IE::BlobMap& outputs) {
@@ -194,9 +258,14 @@ public:
     explicit Executable(const IE::CNNNetwork& model)
         : files_(model), inputs_(names(model.getInputsInfo())), outputs_(names(model.getOutputsInfo())),
           input_info_(model.getInputsInfo()), output_info_(model.getOutputsInfo()), name_(model.getName()) {
-        for (const auto& item : input_info_) check_tensor(item.second->getTensorDesc());
+        for (const auto& item : input_info_) {
+            check_tensor(item.second->getTensorDesc());
+            if (item.second->getPreProcess().getMeanVariant() != IE::MeanVariant::NONE)
+                throw std::runtime_error("model requires input mean preprocessing");
+        }
         for (const auto& item : output_info_) check_tensor(item.second->getTensorDesc());
-        connect_worker();
+        auto socket = connect_worker();
+        socket->send_frame(std::string("L"));
     }
 
     IE::IInferRequestInternal::Ptr CreateInferRequestImpl(IE::InputsDataMap in, IE::OutputsDataMap out) override {
@@ -212,45 +281,93 @@ public:
     void infer(const IE::BlobMap& inputs, const IE::BlobMap& outputs) {
         std::lock_guard<std::mutex> lock(mutex_);
         try {
-            if (!socket_) connect_worker();
-            socket_->send_frame(std::string("I"));
-            for (const auto& name : inputs_) {
-                auto blob = IE::as<IE::MemoryBlob>(inputs.at(name));
-                if (!blob) throw std::runtime_error("non-host input");
-                auto memory = blob->rmap();
-                socket_->send_frame(memory.as<const void*>(), blob->byteSize());
+            if (!setting("SPCUDA_STRICT") && std::chrono::steady_clock::now() < retry_after_) {
+                cpu_fallback(inputs, outputs);
+                return;
             }
-            socket_->status();
+            auto socket = connect_worker();
+            socket->send_frame(std::string("I"));
+            for (const auto& name : inputs_) {
+                auto blob = checked_blob(inputs.at(name), input_info_.at(name)->getTensorDesc());
+                auto memory = blob->rmap();
+                auto ptr = memory.as<const void*>();
+                if (!ptr) throw std::runtime_error("cannot map input");
+                socket->send_frame(ptr, blob->byteSize());
+            }
+            socket->status();
             std::vector<Bytes> results;
             for (const auto& name : outputs_) {
-                auto bytes = socket_->recv_frame();
-                if (bytes.size() != outputs.at(name)->byteSize()) throw std::runtime_error("output tensor size mismatch");
+                auto blob = checked_blob(outputs.at(name), output_info_.at(name)->getTensorDesc());
+                auto bytes = socket->recv_frame(blob->byteSize());
+                if (bytes.size() != blob->byteSize()) throw std::runtime_error("output tensor size mismatch");
                 results.push_back(std::move(bytes));
             }
             for (size_t i=0; i<outputs_.size(); ++i) {
-                auto blob = IE::as<IE::MemoryBlob>(outputs.at(outputs_[i]));
-                if (!blob) throw std::runtime_error("non-host output");
+                auto blob = checked_blob(outputs.at(outputs_[i]), output_info_.at(outputs_[i])->getTensorDesc());
                 auto memory = blob->wmap();
-                std::memcpy(memory.as<void*>(), results[i].data(), results[i].size());
+                auto ptr = memory.as<void*>();
+                if (!ptr) throw std::runtime_error("cannot map output");
+                std::memcpy(ptr, results[i].data(), results[i].size());
             }
+            retry_after_ = {};
         } catch (const std::exception& e) {
-            socket_.reset();
             if (setting("SPCUDA_STRICT")) throw;
+            retry_after_ = std::chrono::steady_clock::now() + std::chrono::seconds(10);
             syslog(LOG_WARNING, "SynologyPhotos CUDA: inference failed: %.400s; using CPU", e.what());
             cpu_fallback(inputs, outputs);
         }
     }
+
 };
 
 Request::Request(const IE::InputsDataMap& in, const IE::OutputsDataMap& out, std::shared_ptr<Executable> exe)
     : IE::IInferRequestInternal(in, out), executable_(std::move(exe)) {
-    for (auto& item : in) _inputs[item.first] = allocate(item.second->getTensorDesc());
+    for (auto& item : in) {
+        _inputs[item.first] = allocate(item.second->getTensorDesc());
+        _deviceInputs[item.first] = _inputs[item.first];
+    }
     for (auto& item : out) _outputs[item.first] = allocate(item.second->getTensorDesc());
+}
+
+void Request::SetBlob(const std::string& name, const IE::Blob::Ptr& blob) {
+    auto input = _networkInputs.find(name);
+    if (input == _networkInputs.end() || !blob) {
+        IE::IInferRequestInternal::SetBlob(name, blob);
+        return;
+    }
+    auto info = input->second;
+    if (info->getPreProcess().getMeanVariant() != IE::MeanVariant::NONE)
+        throw std::runtime_error("request mean preprocessing is unsupported");
+    auto destination = allocate(info->getTensorDesc());
+    const bool preprocess = preProcessingRequired(info, blob, destination);
+    if (!preprocess) {
+        IE::IInferRequestInternal::SetBlob(name, blob);
+        _preProcData.erase(name);
+        return;
+    }
+    // Do not use a previously supplied user buffer as preprocessing output.
+    auto previous = _deviceInputs[name];
+    _deviceInputs[name] = destination;
+    try {
+        IE::IInferRequestInternal::SetBlob(name, blob);
+        _inputs[name] = destination;
+    } catch (...) {
+        _deviceInputs[name] = previous;
+        throw;
+    }
+}
+
+void Request::SetBlob(const std::string& name, const IE::Blob::Ptr& blob,
+                      const IE::PreProcessInfo& info) {
+    if (info.getMeanVariant() != IE::MeanVariant::NONE)
+        throw std::runtime_error("request mean preprocessing is unsupported");
+    IE::IInferRequestInternal::SetBlob(name, blob, info);
 }
 
 void Request::InferImpl() {
     if (!_preProcData.empty()) {
-        _deviceInputs = _inputs;
+        // Preserve the destination buffers selected by the legacy SetBlob
+        // implementation when it registers an ROI or layout conversion.
         execDataPreprocessing(_deviceInputs);
         executable_->infer(_deviceInputs, _outputs);
     } else {

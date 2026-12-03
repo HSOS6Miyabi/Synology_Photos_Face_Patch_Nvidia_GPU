@@ -1,24 +1,33 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
-"""Local Unix-socket inference service."""
+"""Local, bounded Unix-socket inference service."""
 import argparse
 from collections import OrderedDict
+import fcntl
 import hashlib
 import json
-import tempfile
 import logging
+import math
 import os
 from pathlib import Path
 import socket
+import stat
 import struct
+import tempfile
 import threading
+
 import numpy as np
+import onnx
+from onnx import helper as H, TensorProto
 import onnxruntime as ort
 from ir_onnx import convert
 
+DEFAULT_SOCKET = Path("/var/lib/synophoto-cuda/run/worker.sock")
 MAX_FRAME = 256 * 1024 * 1024
+MAX_XML = 8 * 1024 * 1024
 MAX_TENSORS = 64
-CACHE_LIMIT = 12
+COMPUTE_OPS = {"Conv", "FusedConv", "NhwcConv", "Gemm", "FusedGemm",
+               "MatMul", "FusedMatMul", "ConvTranspose"}
 
 
 def read_exact(conn, size):
@@ -29,13 +38,13 @@ def read_exact(conn, size):
         if not count:
             raise EOFError("peer disconnected")
         view = view[count:]
-    return bytes(data)
+    return data
 
 
-def recv(conn):
+def recv(conn, limit=MAX_FRAME, exact=None):
     size, = struct.unpack("<I", read_exact(conn, 4))
-    if size > MAX_FRAME:
-        raise ValueError("frame exceeds limit")
+    if size > limit or (exact is not None and size != exact):
+        raise ValueError("invalid frame size")
     return read_exact(conn, size)
 
 
@@ -46,67 +55,136 @@ def send(conn, data):
     conn.sendall(data)
 
 
-def names(conn):
-    count, = struct.unpack("<I", recv(conn))
+def tensor_bytes(dimensions):
+    if len(dimensions) > 8 or any(not isinstance(x, int) or x <= 0 for x in dimensions):
+        raise ValueError("invalid static tensor dimensions")
+    size = 4 * math.prod(dimensions)
+    if size > MAX_FRAME:
+        raise ValueError("tensor exceeds frame limit")
+    return size
+
+
+def descriptors(conn):
+    count, = struct.unpack("<I", recv(conn, exact=4))
     if not 0 < count <= MAX_TENSORS:
         raise ValueError("invalid tensor count")
-    result = [recv(conn).decode("utf8") for _ in range(count)]
-    if len(set(result)) != count or any(len(x) > 4096 for x in result):
-        raise ValueError("invalid tensor names")
+    result = {}
+    for _ in range(count):
+        name = recv(conn, limit=4096).decode("utf8")
+        raw = recv(conn, limit=64)
+        if not name or name in result or len(raw) % 8:
+            raise ValueError("invalid tensor descriptor")
+        dimensions = list(struct.unpack("<" + "Q" * (len(raw) // 8), raw))
+        tensor_bytes(dimensions)
+        result[name] = dimensions
     return result
 
 
+def model_key(xml, weights):
+    h = hashlib.sha256(struct.pack("<I", len(xml)))
+    h.update(xml)
+    h.update(weights)
+    return h.digest()
+
+
+def validate_profile(events, provider):
+    compute = [e.get("args", {}) for e in events
+               if e.get("cat") == "Node"
+               and e.get("name", "").endswith("_kernel_time")
+               and e.get("args", {}).get("op_name") in COMPUTE_OPS]
+    if not compute or any(e.get("provider") != provider for e in compute):
+        raise RuntimeError("neural network compute operators were not assigned to CUDA")
+
+
+def bind_tensors(desc, aliases, metadata):
+    mapping = {}
+    for name, shape in desc.items():
+        key = aliases[name]
+        meta = metadata[key]
+        if meta.type != "tensor(float)" or meta.shape != shape:
+            raise ValueError("FP32 tensor shape mismatch: " + name)
+        mapping[name] = key
+    if len(set(mapping.values())) != len(mapping) or set(mapping.values()) != set(metadata):
+        raise ValueError("tensor names do not match the IR model")
+    return mapping
+
+
 class Backend:
-    def __init__(self, cpu=False, device=0):
+    def __init__(self, cpu=False, device=0, cache_size=6, gpu_memory_mib=512):
+        if device < 0 or not 1 <= cache_size <= 64 or gpu_memory_mib < 64:
+            raise ValueError("invalid worker resource configuration")
         self.cpu, self.device = cpu, device
+        self.cache_size, self.gpu_memory_mib = cache_size, gpu_memory_mib
         self.provider = "CPUExecutionProvider" if cpu else "CUDAExecutionProvider"
         if self.provider not in ort.get_available_providers():
             raise RuntimeError("required execution provider unavailable: " + self.provider)
         self.cache = OrderedDict()
         self.lock = threading.Lock()
+        if not cpu:
+            # A registered provider alone does not demonstrate access to a CUDA device.
+            graph = H.make_graph(
+                [H.make_node("MatMul", ["a", "b"], ["c"])], "cuda_health",
+                [H.make_tensor_value_info(name, TensorProto.FLOAT, [2, 2]) for name in ("a", "b")],
+                [H.make_tensor_value_info("c", TensorProto.FLOAT, [2, 2])])
+            model = H.make_model(graph, opset_imports=[H.make_opsetid("", 17)], ir_version=9)
+            identity = np.eye(2, dtype=np.float32)
+            session = self.session(model)
+            result = session.run(["c"], {"a": identity, "b": identity})[0]
+            if not np.array_equal(result, identity):
+                raise RuntimeError("CUDA startup calculation failed")
+            logging.info("CUDA device %d passed startup inference", device)
 
-    def compile(self, xml, weights):
-        key = hashlib.sha256(struct.pack('<I', len(xml)) + xml + weights).digest()
-        with self.lock:
-            if key in self.cache:
-                self.cache.move_to_end(key)
-                return self.cache[key]
-            model, inputs, outputs = convert(xml, weights)
+    def session(self, model):
+        with tempfile.TemporaryDirectory(prefix="spcuda-profile-") as temp:
             opts = ort.SessionOptions()
             opts.log_severity_level = 3
             opts.intra_op_num_threads = 2
             opts.inter_op_num_threads = 1
             if not self.cpu:
                 opts.enable_profiling = True
-                opts.profile_file_prefix = str(Path(tempfile.gettempdir()) / ("spcuda-" + key.hex()[:16]))
+                opts.profile_file_prefix = str(Path(temp) / "profile")
             providers = [self.provider] if self.cpu else [
-                (self.provider, {"device_id": self.device, "cudnn_conv_algo_search": "HEURISTIC", "use_tf32": 0}),
-                "CPUExecutionProvider"]
+                (self.provider, {"device_id": self.device, "cudnn_conv_algo_search": "HEURISTIC",
+                                 "use_tf32": 0, "gpu_mem_limit": self.gpu_memory_mib * 1024**2,
+                                 "arena_extend_strategy": "kSameAsRequested"}), "CPUExecutionProvider"]
             session = ort.InferenceSession(model.SerializeToString(), sess_options=opts, providers=providers)
             session.disable_fallback()
             if self.provider not in session.get_providers():
                 raise RuntimeError("required execution provider failed to initialize")
+            for item in session.get_inputs() + session.get_outputs():
+                if item.type != "tensor(float)":
+                    raise ValueError("only FP32 external tensors are supported")
+                tensor_bytes(item.shape)
             if not self.cpu:
-                # Confirm a compute-intensive operation actually executes on the CUDA provider.
                 feeds = {i.name: np.zeros(i.shape, dtype=np.float32) for i in session.get_inputs()}
                 try:
-                    session.run(None, feeds)
+                    results = session.run(None, feeds)
+                    if any(not np.isfinite(r).all() for r in results):
+                        raise RuntimeError("non-finite GPU warm-up result")
                 finally:
                     profile = Path(session.end_profiling())
-                try:
-                    events = json.loads(profile.read_text())
-                    compute = [e["args"] for e in events if e.get("cat") == "Node"
-                               and e.get("name", "").endswith("_kernel_time")
-                               and e.get("args", {}).get("op_name") in
-                               ("Conv", "FusedConv", "NhwcConv", "Gemm", "FusedGemm", "MatMul", "FusedMatMul")]
-                    if not compute or not all(e.get("provider") == self.provider for e in compute):
-                        raise RuntimeError("neural network compute operators were not assigned to CUDA")
-                finally:
-                    profile.unlink(missing_ok=True)
+                validate_profile(json.loads(profile.read_text()), self.provider)
+            return session
+
+    def cached(self, key):
+        with self.lock:
+            value = self.cache.get(key)
+            if value is not None:
+                self.cache.move_to_end(key)
+            return value
+
+    def compile(self, key, xml, weights):
+        with self.lock:
+            if key in self.cache:
+                self.cache.move_to_end(key)
+                return self.cache[key]
+            model, inputs, outputs = convert(xml, weights)
+            # Evict before allocation to limit the number of retained CUDA sessions.
+            while len(self.cache) >= self.cache_size:
+                self.cache.popitem(last=False)
+            session = self.session(model)
             value = session, inputs, outputs
             self.cache[key] = value
-            while len(self.cache) > CACHE_LIMIT:
-                self.cache.popitem(last=False)
             logging.info("Loaded %s with %s", model.graph.name, self.provider)
             return value
 
@@ -114,99 +192,134 @@ class Backend:
         with conn:
             conn.settimeout(180)
             try:
-                if recv(conn) != b"SPCUDA1":
+                if recv(conn, limit=7) != b"SPCUDA2":
                     raise ValueError("unsupported protocol")
-                xml, weights = recv(conn), recv(conn)
-                input_names, output_names = names(conn), names(conn)
-                session, input_alias, output_alias = self.compile(xml, weights)
-                input_map = {x: input_alias[x] for x in input_names}
-                output_map = [output_alias[x] for x in output_names]
-                metadata = {i.name: i for i in session.get_inputs()}
-                if set(input_map.values()) != set(metadata):
-                    raise ValueError("input tensors do not match IR")
-                if len(set(output_map)) != len(output_map) or set(output_map) != {i.name for i in session.get_outputs()}:
-                    raise ValueError("output tensors do not match IR")
-                for item in metadata.values():
-                    if item.type != "tensor(float)" or any(not isinstance(x, int) or x <= 0 for x in item.shape):
-                        raise ValueError("only static FP32 input tensors are supported")
+                key = bytes(recv(conn, limit=32))
+                if len(key) not in (0, 32):
+                    raise ValueError("invalid model key")
+                value = self.cached(key) if key else None
+                send(conn, b"H" if value is not None else b"M")
+                if value is None:
+                    xml, weights = recv(conn, limit=MAX_XML), recv(conn)
+                    calculated = model_key(xml, weights)
+                    if key and key != calculated:
+                        raise ValueError("model key does not match model bytes")
+                    key = calculated
+                    value = self.compile(key, xml, weights)
+                    del xml, weights
+                session, input_alias, output_alias = value
                 send(conn, b"")
+                send(conn, key)
                 send(conn, b"CPU" if self.cpu else b"CUDA")
+                ins, outs = descriptors(conn), descriptors(conn)
+                input_map = bind_tensors(ins, input_alias, {i.name: i for i in session.get_inputs()})
+                output_map = bind_tensors(outs, output_alias, {i.name: i for i in session.get_outputs()})
+                send(conn, b"")
+                action = recv(conn, exact=1)
+                if action == b"L":
+                    return
+                if action != b"I":
+                    raise ValueError("invalid inference request")
+                feeds = {input_map[name]: np.frombuffer(recv(conn, exact=tensor_bytes(shape)),
+                         dtype="<f4").reshape(shape) for name, shape in ins.items()}
+                results = session.run(list(output_map.values()), feeds)
+                encoded = []
+                for (name, shape), output in zip(outs.items(), results):
+                    if list(output.shape) != shape or output.dtype != np.float32 or not np.isfinite(output).all():
+                        raise ValueError("invalid inference output: " + name)
+                    encoded.append(np.ascontiguousarray(output, dtype="<f4").tobytes())
+                send(conn, b"")
+                for raw in encoded:
+                    send(conn, raw)
             except EOFError:
                 return
             except Exception as exc:
-                logging.exception("Model load failed")
-                send(conn, str(exc).encode()[:4096])
-                return
-            while True:
+                logging.exception("CUDA request failed")
                 try:
-                    conn.settimeout(None)
-                    if recv(conn) != b"I":
-                        raise ValueError("invalid inference request")
-                    conn.settimeout(180)
-                    feeds = {}
-                    for name, onnx_name in input_map.items():
-                        raw = recv(conn)
-                        expected = metadata[onnx_name].shape
-                        data = np.frombuffer(raw, dtype="<f4")
-                        if data.size != np.prod(expected):
-                            raise ValueError("input byte size mismatch: " + name)
-                        feeds[onnx_name] = data.reshape(expected)
-                    result = session.run(output_map, feeds)
-                    encoded = []
-                    for value in result:
-                        if value.dtype != np.float32 or not np.isfinite(value).all():
-                            raise ValueError("invalid inference output")
-                        encoded.append(np.ascontiguousarray(value, dtype="<f4").tobytes())
-                    send(conn, b"")
-                    for raw in encoded:
-                        send(conn, raw)
-                except EOFError:
-                    return
-                except Exception as exc:
-                    logging.exception("Inference failed")
-                    send(conn, str(exc).encode()[:4096])
-                    return
+                    send(conn, str(exc).encode()[:4096] or b"CUDA request failed")
+                except OSError:
+                    pass
+
+
+def socket_lock(path):
+    fd = os.open(str(path) + ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
+            raise ValueError("unsafe worker lock")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def clear_stale_socket(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid():
+        raise ValueError("refusing to replace a non-worker socket path")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as check:
+        check.settimeout(1)
+        try:
+            check.connect(str(path))
+        except ConnectionRefusedError:
+            path.unlink()
+        else:
+            raise RuntimeError("worker already running")
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--socket", type=Path, default=Path("/var/run/synophoto-cuda/worker.sock"))
+    ap.add_argument("--socket", type=Path, default=DEFAULT_SOCKET)
     ap.add_argument("--gid", type=int, default=os.getgid())
     ap.add_argument("--device", type=int, default=0)
+    ap.add_argument("--cache-size", type=int, default=6)
+    ap.add_argument("--gpu-memory-mib", type=int, default=512)
+    ap.add_argument("--max-clients", type=int, default=8)
     ap.add_argument("--cpu-test", action="store_true")
     args = ap.parse_args()
+    if not 1 <= args.max_clients <= 32:
+        ap.error("max-clients must be between 1 and 32")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    backend = Backend(args.cpu_test, args.device)
-    limit = threading.BoundedSemaphore(32)
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
-        if args.socket.exists():
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as check:
-                try:
-                    check.connect(str(args.socket))
-                except ConnectionRefusedError:
-                    args.socket.unlink()
-                else:
-                    raise RuntimeError("worker already running")
-        server.bind(str(args.socket))
-        os.chown(args.socket, -1, args.gid)
-        args.socket.chmod(0o660)
-        server.listen(32)
-        logging.info("Listening at %s using %s", args.socket, backend.provider)
-        while True:
-            conn, _ = server.accept()
-            if not limit.acquire(blocking=False):
-                conn.close()
-                continue
+    fd = socket_lock(args.socket)
+    try:
+        clear_stale_socket(args.socket)
+        backend = Backend(args.cpu_test, args.device, args.cache_size, args.gpu_memory_mib)
+        limit = threading.BoundedSemaphore(args.max_clients)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+            server.bind(str(args.socket))
+            try:
+                os.chown(args.socket, -1, args.gid)
+                args.socket.chmod(0o660)
+                server.listen(64)
+                logging.info("Listening at %s using %s", args.socket, backend.provider)
+                while True:
+                    limit.acquire()
+                    try:
+                        conn, _ = server.accept()
+                    except BaseException:
+                        limit.release()
+                        raise
 
-            def handle(sock):
-                try:
-                    backend.connection(sock)
-                except (OSError, EOFError):
-                    logging.debug("Client disconnected")
-                finally:
-                    limit.release()
+                    def handle(sock):
+                        try:
+                            backend.connection(sock)
+                        finally:
+                            limit.release()
 
-            threading.Thread(target=handle, args=(conn,), daemon=True).start()
+                    try:
+                        threading.Thread(target=handle, args=(conn,), daemon=True).start()
+                    except BaseException:
+                        conn.close()
+                        limit.release()
+                        raise
+            finally:
+                args.socket.unlink(missing_ok=True)
+    finally:
+        os.close(fd)
 
 
 if __name__ == "__main__":

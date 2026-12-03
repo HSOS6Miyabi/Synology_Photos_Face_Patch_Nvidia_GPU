@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
-"""Install or remove the Synology Photos CUDA adapter."""
+"""Install, inspect or restore the Synology Photos CUDA adapter."""
 import argparse
+import base64
+import errno
 import fcntl
 import hashlib
 import json
@@ -9,6 +11,7 @@ import os
 import pathlib
 import pwd
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -17,27 +20,44 @@ import xml.etree.ElementTree as ET
 from patch import ELF, IE_LOAD, CUDA_LOAD, platform_patch, model_patch
 
 BASE = pathlib.Path(__file__).resolve().parent
+STATE = pathlib.Path("/var/lib/synophoto-cuda")
+LEGACY_BACKUP = pathlib.Path("/var/packages/SynologyPhotos/var/nvidia-patch")
 LIBRARY = "libspcuda.so"
 PLUGIN = "libspcuda_backend.so"
 PLATFORM = "libsynophoto-plugin-platform.so"
 MODEL = "libsynophoto-plugin-model.so"
+SUFFIXES = ("", ".1", ".1.0")
+ALLOWED = {LIBRARY, PLUGIN, "plugins.xml"} | {
+    base + suffix for base in (MODEL, PLATFORM) for suffix in SUFFIXES
+}
 
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def atomic(path, data, mode=0o644, owner=None):
+def sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def atomic(path, data, mode=0o644, owner=None, attrs=None):
     fd, temp = tempfile.mkstemp(dir=str(path.parent), prefix=".spcuda-")
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(data)
             stream.flush()
-            os.fchmod(stream.fileno(), mode)
             if owner is not None:
                 os.fchown(stream.fileno(), *owner)
+            os.fchmod(stream.fileno(), mode)
+            for key, value in (attrs or {}).items():
+                os.setxattr(stream.fileno(), key, base64.b64decode(value, validate=True))
             os.fsync(stream.fileno())
         os.replace(temp, path)
+        sync_dir(path.parent)
     finally:
         if os.path.exists(temp):
             os.unlink(temp)
@@ -45,7 +65,14 @@ def atomic(path, data, mode=0o644, owner=None):
 
 def metadata(path):
     s = path.stat()
-    return (s.st_mode & 0o7777, (s.st_uid, s.st_gid))
+    attrs = {}
+    try:
+        for key in os.listxattr(path):
+            attrs[key] = base64.b64encode(os.getxattr(path, key)).decode("ascii")
+    except OSError as exc:
+        if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP):
+            raise
+    return s.st_mode & 0o7777, (s.st_uid, s.st_gid), attrs
 
 
 def registry(data, lib, plugin, absolute=False):
@@ -54,8 +81,8 @@ def registry(data, lib, plugin, absolute=False):
     if root.tag != "ie" or items is None:
         raise ValueError("unexpected Inference Engine plugins.xml format")
     names = [node.attrib.get("name") for node in items.findall("plugin")]
-    if "CPU" not in names or "CUDA" in names:
-        raise ValueError("expected CPU and no existing CUDA plugin registration")
+    if "CPU" not in names or "CUDA" in names or len(names) != len(set(names)):
+        raise ValueError("expected unique plugin registrations, including CPU but not CUDA")
     if absolute:
         for item in items.findall("plugin"):
             location = pathlib.Path(item.attrib["location"])
@@ -65,60 +92,82 @@ def registry(data, lib, plugin, absolute=False):
     return ET.tostring(root, encoding="utf-8", xml_declaration=True)
 
 
-def prepare(lib, plugin, shim):
+def prepare(lib, plugin, shim, snapshot=None):
+    """Generate replacements from the exact originals recorded in snapshot."""
+    snapshot = {} if snapshot is None else snapshot
+
+    def original(path):
+        if path not in snapshot:
+            if path.is_symlink() or not path.is_file():
+                raise ValueError("expected regular package file: " + str(path))
+            data = path.read_bytes()
+            snapshot[path] = (data, metadata(path))
+        return snapshot[path][0]
+
+    def resolve(path):
+        target = path.resolve(strict=True)
+        if target.parent != lib:
+            raise ValueError("library points outside package library directory: " + str(path))
+        snapshot[("link", path)] = target
+        return target
+
     if not plugin.is_file() or not shim.is_file():
         raise ValueError("CUDA plugin and compiled adapter must be regular files")
-    model = (lib / MODEL).resolve(strict=True)
-    engine = ELF((lib / "libinference_engine.so").read_bytes())
+    plugin_data, shim_data = plugin.read_bytes(), shim.read_bytes()
+    engine = ELF(original(resolve(lib / "libinference_engine.so")))
     engine.symbol(IE_LOAD, True)
-    ELF(shim.read_bytes()).symbol(CUDA_LOAD, True)
-    ELF(plugin.read_bytes()).symbol(b"CreatePluginEngine", True)
-    # Preserve symlinks; patch each distinct real library exactly once.
+    ELF(shim_data).symbol(CUDA_LOAD, True)
+    ELF(plugin_data).symbol(b"CreatePluginEngine", True)
     changes = {}
-    candidates = [lib / (MODEL + suffix) for suffix in ("", ".1", ".1.0")]
-    for file in candidates:
-        if file.is_file():
-            target = file.resolve()
-            if target.parent != lib:
-                raise ValueError("model library points outside package library directory")
-            if target not in changes:
-                changes[target] = model_patch(target.read_bytes(), legacy=not (lib / PLATFORM).is_file())
-    for file in [lib / (PLATFORM + s) for s in ("", ".1", ".1.0")]:
-        if file.is_file():
-            target = file.resolve()
-            if target.parent != lib:
-                raise ValueError("platform library points outside package library directory")
-            if target not in changes:
-                changes[target] = platform_patch(target.read_bytes())
-    if model not in changes:
+    for base in (MODEL, PLATFORM):
+        for suffix in SUFFIXES:
+            path = lib / (base + suffix)
+            if not path.exists() and not path.is_symlink():
+                continue
+            target = resolve(path)
+            if target in changes:
+                continue
+            data = original(target)
+            changes[target] = (model_patch(data, legacy=not (lib / PLATFORM).is_file())
+                               if base == MODEL else platform_patch(data))
+    if resolve(lib / MODEL) not in changes:
         raise ValueError("missing model library")
-    xml = (lib / "plugins.xml").resolve(strict=True)
-    if xml.parent != lib:
-        raise ValueError("plugins.xml points outside package library directory")
-    changes[xml] = registry(xml.read_bytes(), lib, lib / PLUGIN)
-    for path, source in [(lib / LIBRARY, shim), (lib / PLUGIN, plugin)]:
+    xml = resolve(lib / "plugins.xml")
+    changes[xml] = registry(original(xml), lib, lib / PLUGIN)
+    for path, data in ((lib / LIBRARY, shim_data), (lib / PLUGIN, plugin_data)):
         if path.exists() or path.is_symlink():
             raise ValueError("existing file requires uninstall: " + str(path))
-        changes[path] = source.read_bytes()
+        snapshot[path] = (None, (0o755, (0, 0), {}))
+        changes[path] = data
+    if any(p.name not in ALLOWED for p in changes):
+        raise ValueError("unsupported package library filename")
     return changes
 
 
 def preflight(root, lib, plugin, user):
-    # A separate process isolates legacy runtime crashes from the installer.
     with tempfile.TemporaryDirectory(prefix="spcuda-check-") as temp:
         path = pathlib.Path(temp)
         path.chmod(0o755)
+        test_plugin = path / PLUGIN
+        test_plugin.write_bytes(plugin.read_bytes())
+        test_plugin.chmod(0o644)
+        script = path / "probe.py"
+        shutil.copyfile(BASE / "probe.py", script)
+        script.chmod(0o644)
         xml = path / "plugins.xml"
-        xml.write_bytes(registry((lib / "plugins.xml").read_bytes(), lib, plugin, True))
-        cmd = [sys.executable, str(BASE / "probe.py"), "--lib", str(lib),
+        xml.write_bytes(registry((lib / "plugins.xml").read_bytes(), lib, test_plugin, True))
+        xml.chmod(0o644)
+        cmd = [sys.executable, str(script), "--lib", str(lib),
                "--xml", str(xml), "--models", str(root / "models")]
         env = os.environ.copy()
         env.pop("SPCUDA_TEST_CPU", None)
+        env.pop("SPCUDA_SOCKET", None)
         env["SPCUDA_STRICT"] = "1"
-        env["LD_LIBRARY_PATH"] = str(lib) + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
+        env["LD_LIBRARY_PATH"] = str(lib)
         if user:
             pwd.getpwnam(user)
-            cmd = ["sudo", "-u", user, "env", "-u", "SPCUDA_TEST_CPU", "SPCUDA_STRICT=1", "LD_LIBRARY_PATH=" + env["LD_LIBRARY_PATH"]] + cmd
+            cmd = ["sudo", "-u", user, "env", "-u", "SPCUDA_TEST_CPU", "-u",
+                   "SPCUDA_SOCKET", "SPCUDA_STRICT=1", "LD_LIBRARY_PATH=" + str(lib)] + cmd
         subprocess.run(cmd, env=env, check=True, timeout=600)
 
 
@@ -126,100 +175,201 @@ def service(action):
     subprocess.run(["synopkgctl", action, "SynologyPhotos"], check=True, timeout=180)
 
 
+def file_digest(path):
+    if path.is_symlink():
+        raise ValueError("unexpected symlink: " + str(path))
+    if not path.exists():
+        return None
+    if not path.is_file():
+        raise ValueError("unexpected file type: " + str(path))
+    return digest(path.read_bytes())
+
+
 def verify(lib, manifest, field):
     for name, item in manifest.items():
-        path = lib / name
-        expected = item[field]
-        if expected is None:
-            if path.exists() or path.is_symlink():
-                raise ValueError("unexpected file: " + str(path))
-        elif path.is_symlink() or not path.is_file() or digest(path.read_bytes()) != expected:
-            raise ValueError("file changed: " + str(path) + "; do not restore across Photos updates")
+        expected = (item["original"], item["installed"]) if field == "either" else (item[field],)
+        if file_digest(lib / name) not in expected:
+            raise ValueError("file changed: " + str(lib / name) + "; do not restore across Photos updates")
+
+
+def check_backups(backup, manifest):
+    for name, item in manifest.items():
+        if item["original"] is not None and file_digest(backup / name) != item["original"]:
+            raise ValueError("backup checksum mismatch: " + name)
 
 
 def restore(lib, backup, manifest):
+    check_backups(backup, manifest)
     for name, item in manifest.items():
         path = lib / name
         if item["original"] is None:
             if path.exists():
                 path.unlink()
+                sync_dir(lib)
         else:
-            data = (backup / name).read_bytes()
-            if digest(data) != item["original"]:
-                raise ValueError("backup checksum mismatch: " + name)
-            atomic(path, data, item["mode"], tuple(item["owner"]))
+            atomic(path, (backup / name).read_bytes(), item["mode"],
+                   tuple(item["owner"]), item.get("attrs"))
+
+
+def load_manifest(lib, backup):
+    if backup.is_symlink() or (backup / "manifest.json").is_symlink():
+        raise ValueError("unsafe backup path")
+    info = backup.stat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
+        raise ValueError("backup must be a private root-owned directory")
+    info = (backup / "manifest.json").stat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
+        raise ValueError("manifest must be a private root-owned file")
+    doc = json.loads((backup / "manifest.json").read_text())
+    if "files" in doc:
+        if doc.get("version") != 1 or doc.get("target") != str(lib):
+            raise ValueError("backup belongs to a different Photos installation")
+        manifest = doc["files"]
+    else:
+        manifest = doc
+    if not isinstance(manifest, dict) or not manifest or set(manifest) - ALLOWED:
+        raise ValueError("invalid backup manifest")
+    if not {LIBRARY, PLUGIN, "plugins.xml"}.issubset(manifest) or not any(
+        name.startswith(MODEL) for name in manifest
+    ):
+        raise ValueError("incomplete backup manifest")
+    for name, item in manifest.items():
+        for field in ("original", "installed"):
+            val = item[field]
+            if val is None and field == "original" and name in (LIBRARY, PLUGIN):
+                continue
+            if not isinstance(val, str) or len(val) != 64 or any(c not in "0123456789abcdef" for c in val):
+                raise ValueError("invalid manifest checksum")
+        if not isinstance(item["mode"], int) or not 0 <= item["mode"] <= 0o7777:
+            raise ValueError("invalid manifest file mode")
+        if len(item["owner"]) != 2 or any(not isinstance(x, int) or x < 0 for x in item["owner"]):
+            raise ValueError("invalid manifest file owner")
+    return manifest
+
+
+def remove_backup(backup):
+    shutil.rmtree(backup)
+    sync_dir(backup.parent)
+
+
+def save_backup(lib, backup, snapshot, changes):
+    staging = pathlib.Path(tempfile.mkdtemp(prefix=".spcuda-backup-", dir=str(backup.parent)))
+    manifest = {}
+    try:
+        for path, replacement in changes.items():
+            data, (mode, owner, attrs) = snapshot[path]
+            manifest[path.name] = dict(original=digest(data) if data is not None else None,
+                                       installed=digest(replacement), mode=mode, owner=owner, attrs=attrs)
+            if data is not None:
+                atomic(staging / path.name, data, 0o600)
+        doc = dict(version=1, target=str(lib), files=manifest)
+        atomic(staging / "manifest.json", json.dumps(doc, indent=2).encode(), 0o600)
+        if backup.exists() or backup.is_symlink():
+            raise ValueError("backup already exists")
+        os.rename(staging, backup)
+        sync_dir(backup.parent)
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging)
+    return manifest
 
 
 def install(args, root, lib, backup):
-    if backup.exists():
-        raise ValueError("backup already exists; use status or uninstall first")
-    changes = prepare(lib, args.plugin.resolve(), args.shim.resolve())
+    if backup.exists() or backup.is_symlink():
+        raise ValueError("backup already exists; use status, uninstall or recover first")
+    plugin, shim = args.plugin.resolve(), args.shim.resolve()
+    snapshot = {}
+    changes = prepare(lib, plugin, shim, snapshot)
     print("ABI check passed; testing original models on CUDA", flush=True)
-    preflight(root, lib, args.plugin.resolve(), args.service_user)
-    backup.mkdir(mode=0o700, parents=True)
-    manifest = {}
-    for path, replacement in changes.items():
-        original = path.read_bytes() if path.is_file() else None
-        mode, owner = metadata(path) if original is not None else (0o755, (0, 0))
-        manifest[path.name] = dict(original=digest(original) if original is not None else None,
-                                   installed=digest(replacement), mode=mode, owner=owner)
-        if original is not None:
-            atomic(backup / path.name, original, 0o600)
-    atomic(backup / "manifest.json", json.dumps(manifest, indent=2).encode(), 0o600)
+    # Test the exact backend bytes from the installation plan.
+    with tempfile.TemporaryDirectory(prefix="spcuda-plan-") as temp:
+        candidate = pathlib.Path(temp) / PLUGIN
+        candidate.write_bytes(changes[lib / PLUGIN])
+        preflight(root, lib, candidate, args.service_user)
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    manifest = save_backup(lib, backup, snapshot, changes)
     stopped = False
     modified = False
     try:
         service("stop")
         stopped = True
+        current = {}
+        if prepare(lib, plugin, shim, current) != changes or current != snapshot:
+            raise ValueError("Photos files or installation payload changed during preflight")
         verify(lib, manifest, "original")
         modified = True
         for path, data in changes.items():
             info = manifest[path.name]
-            atomic(path, data, info["mode"], tuple(info["owner"]))
+            atomic(path, data, info["mode"], tuple(info["owner"]), info["attrs"])
         verify(lib, manifest, "installed")
         service("start")
     except BaseException:
         if modified:
             service("stop")
+            verify(lib, manifest, "either")
             restore(lib, backup, manifest)
             verify(lib, manifest, "original")
+        # Retain the journal if stopping, restoration or starting the service fails.
         if stopped:
             service("start")
-        shutil.rmtree(backup)
+            remove_backup(backup)
         raise
     print("CUDA adapter installed; inspect system logs for CUDA network loads")
 
 
-def uninstall(lib, backup):
-    manifest = json.loads((backup / "manifest.json").read_text())
-    verify(lib, manifest, "installed")
-    for name, item in manifest.items():
-        if item["original"] is not None and digest((backup / name).read_bytes()) != item["original"]:
-            raise ValueError("backup checksum mismatch: " + name)
+def uninstall(lib, backup, recover=False):
+    manifest = load_manifest(lib, backup)
+    verify(lib, manifest, "either" if recover else "installed")
+    check_backups(backup, manifest)
     service("stop")
+    # Verify again after the service has stopped.
     try:
-        restore(lib, backup, manifest)
-        verify(lib, manifest, "original")
-    finally:
+        verify(lib, manifest, "either" if recover else "installed")
+        check_backups(backup, manifest)
+    except BaseException:
         service("start")
-    shutil.rmtree(backup)
+        raise
+    restore(lib, backup, manifest)
+    verify(lib, manifest, "original")
+    service("start")
+    remove_backup(backup)
     print("Original Photos files restored")
+
+
+def state_parent(path):
+    """Create root-controlled state directories; reject writable ancestors."""
+    path = path.resolve()
+    for parent in reversed((path, *path.parents)):
+        if not parent.exists():
+            parent.mkdir(mode=0o755)
+        s = parent.stat()
+        if not stat.S_ISDIR(s.st_mode) or s.st_uid != 0 or s.st_mode & 0o022:
+            raise ValueError("unsafe state directory: " + str(parent))
+    return path
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("action", choices=["check", "install", "uninstall", "status"])
+    ap.add_argument("action", choices=["check", "install", "uninstall", "recover", "status"])
     ap.add_argument("--root", type=pathlib.Path, default=pathlib.Path("/var/packages/SynologyPhotos/target"))
-    ap.add_argument("--backup", type=pathlib.Path, default=pathlib.Path("/var/packages/SynologyPhotos/var/nvidia-patch"))
+    ap.add_argument("--backup", type=pathlib.Path, default=STATE / "backup")
     ap.add_argument("--plugin", type=pathlib.Path, default=BASE / PLUGIN)
     ap.add_argument("--shim", type=pathlib.Path, default=BASE / LIBRARY)
-    ap.add_argument("--service-user", default=None, help="run model preflight under this DSM account")
+    ap.add_argument("--service-user", default=None, help="DSM account used by the Photos worker")
     args = ap.parse_args()
     root = args.root.resolve(strict=True)
     lib = (root / "usr/lib").resolve(strict=True)
-    backup = args.backup.resolve()
-    if args.action in ("install", "uninstall") and os.geteuid() != 0:
+    if args.backup == STATE / "backup" and not args.backup.exists() and LEGACY_BACKUP.exists():
+        ap.error("previous release detected; uninstall it using its original installer before upgrading")
+    if args.backup.is_symlink():
+        ap.error("backup must not be a symlink")
+    backup = args.backup.parent.resolve() / args.backup.name
+    if args.action in ("install", "uninstall", "recover") and os.geteuid() != 0:
         ap.error("run this operation as root")
+    if args.action in ("check", "install"):
+        if args.service_user is None:
+            args.service_user = "SynologyPhotos"
+        pwd.getpwnam(args.service_user)
     if args.action == "check":
         prepare(lib, args.plugin.resolve(), args.shim.resolve())
         preflight(root, lib, args.plugin.resolve(), args.service_user)
@@ -228,21 +378,31 @@ def main():
         if not backup.exists():
             print("Not installed")
             return
-        manifest = json.loads((backup / "manifest.json").read_text())
-        verify(lib, manifest, "installed")
+        manifest = load_manifest(lib, backup)
+        try:
+            verify(lib, manifest, "installed")
+        except ValueError:
+            verify(lib, manifest, "either")
+            print("Installation incomplete or restoration pending; run recover")
+            return
         print("Installed; all patched files match the saved manifest")
         return
-    backup.parent.mkdir(parents=True, exist_ok=True)
-    with (backup.parent / ".nvidia-patch.lock").open("a") as lock:
+    state_parent(backup.parent)
+    lock_path = backup.parent / ".nvidia-patch.lock"
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "r+") as lock:
+        s = os.fstat(lock.fileno())
+        if not stat.S_ISREG(s.st_mode) or s.st_uid != 0 or s.st_nlink != 1 or s.st_mode & 0o077:
+            raise ValueError("unsafe installation lock")
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if args.action == "install":
             install(args, root, lib, backup)
         else:
-            uninstall(lib, backup)
+            uninstall(lib, backup, recover=args.action == "recover")
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+    except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as exc:
         sys.exit("Error: " + str(exc))
