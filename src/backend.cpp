@@ -3,6 +3,9 @@
 #include <limits>
 #include <algorithm>
 #include <chrono>
+#include <atomic>
+#include <fcntl.h>
+#include <poll.h>
 #include <inference_engine.hpp>
 #include <cpp_interfaces/interface/ie_iplugin_internal.hpp>
 #include <cpp_interfaces/impl/ie_executable_network_thread_safe_default.hpp>
@@ -22,6 +25,7 @@ namespace IE = InferenceEngine;
 using Strings = std::vector<std::string>;
 using Bytes = std::vector<char>;
 constexpr size_t MaxFrame = 256u * 1024u * 1024u;
+constexpr size_t MaxXml = 8u * 1024u * 1024u;
 
 static bool setting(const char* key) {
     const char* value = std::getenv(key);
@@ -45,11 +49,11 @@ struct ModelFiles {
     ModelFiles(const ModelFiles&) = delete;
 };
 
-static Bytes file_bytes(const std::string& path) {
+static Bytes file_bytes(const std::string& path, size_t limit = MaxFrame) {
     std::ifstream stream(path, std::ios::binary | std::ios::ate);
     if (!stream) throw std::runtime_error("cannot open serialized model");
     auto n = stream.tellg();
-    if (n < 0 || static_cast<uint64_t>(n) > MaxFrame) throw std::runtime_error("model too large");
+    if (n < 0 || static_cast<uint64_t>(n) > limit) throw std::runtime_error("model too large");
     Bytes result(static_cast<size_t>(n));
     stream.seekg(0);
     if (!stream.read(result.data(), result.size())) throw std::runtime_error("cannot read model");
@@ -75,14 +79,35 @@ public:
         address.sun_family = AF_UNIX;
         if (std::strlen(path) >= sizeof(address.sun_path)) throw std::runtime_error("socket path too long");
         std::strcpy(address.sun_path, path);
-        fd_ = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        fd_ = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
         if (fd_ < 0) throw std::runtime_error("cannot create CUDA worker socket");
-        timeval timeout{180, 0};
-        if (setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) ||
-            setsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) ||
-            connect(fd_, reinterpret_cast<sockaddr*>(&address), sizeof(address))) {
+        try {
+            if (connect(fd_, reinterpret_cast<sockaddr*>(&address), sizeof(address))) {
+                if (errno != EINPROGRESS)
+                    throw std::runtime_error("CUDA worker socket is unavailable");
+                pollfd pending{fd_, POLLOUT, 0};
+                if (poll(&pending, 1, 2000) <= 0)
+                    throw std::runtime_error("CUDA worker connection timed out");
+                int error = 0;
+                socklen_t size = sizeof(error);
+                if (getsockopt(fd_, SOL_SOCKET, SO_ERROR, &error, &size) || error)
+                    throw std::runtime_error("CUDA worker connection failed");
+            }
+            ucred peer{};
+            socklen_t peer_size = sizeof(peer);
+            if (getsockopt(fd_, SOL_SOCKET, SO_PEERCRED, &peer, &peer_size) ||
+                (peer.uid != 0 && !(setting("SPCUDA_TEST_CPU") && peer.uid == geteuid())))
+                throw std::runtime_error("CUDA worker peer is not trusted");
+            int flags = fcntl(fd_, F_GETFL);
+            if (flags < 0 || fcntl(fd_, F_SETFL, flags & ~O_NONBLOCK))
+                throw std::runtime_error("cannot configure CUDA worker socket");
+            timeval timeout{180, 0};
+            if (setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) ||
+                setsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)))
+                throw std::runtime_error("cannot configure CUDA worker timeouts");
+        } catch (...) {
             close(fd_); fd_ = -1;
-            throw std::runtime_error("cannot connect to CUDA worker");
+            throw;
         }
     }
     ~Socket() { if (fd_ >= 0) close(fd_); }
@@ -200,6 +225,9 @@ class Executable final : public IE::ExecutableNetworkThreadSafeDefault {
     std::mutex mutex_;
     Bytes key_;
     std::chrono::steady_clock::time_point retry_after_{};
+    // 0: no inference yet, 1: CUDA worker, 2: original CPU, 3: test worker.
+    std::atomic<unsigned> execution_{0};
+    unsigned worker_mode_ = 1;
     std::unique_ptr<IE::Core> cpu_core_;
     std::unique_ptr<IE::ExecutableNetwork> cpu_;
     IE::InputsDataMap input_info_;
@@ -212,7 +240,7 @@ class Executable final : public IE::ExecutableNetworkThreadSafeDefault {
         socket->send_frame(key_);
         auto decision = socket->recv_frame(1);
         if (decision == Bytes{'M'}) {
-            socket->send_frame(file_bytes(files_.xml));
+            socket->send_frame(file_bytes(files_.xml, MaxXml));
             socket->send_frame(file_bytes(files_.bin));
         } else if (decision != Bytes{'H'}) {
             throw std::runtime_error("incompatible CUDA worker protocol");
@@ -229,6 +257,7 @@ class Executable final : public IE::ExecutableNetworkThreadSafeDefault {
         socket->descriptors(output_info_);
         socket->status();
         key_ = std::move(key);
+        worker_mode_ = mode == "CUDA" ? 1u : 3u;
         return socket;
     }
 
@@ -252,30 +281,46 @@ class Executable final : public IE::ExecutableNetworkThreadSafeDefault {
         for (auto& item : inputs) request.SetBlob(item.first, item.second);
         for (auto& item : outputs) request.SetBlob(item.first, item.second);
         request.Infer();
+        if (execution_.exchange(2) != 2)
+            syslog(LOG_INFO, "SynologyPhotos CUDA: inference executing on original CPU backend");
     }
 
 public:
     explicit Executable(const IE::CNNNetwork& model)
         : files_(model), inputs_(names(model.getInputsInfo())), outputs_(names(model.getOutputsInfo())),
-          input_info_(model.getInputsInfo()), output_info_(model.getOutputsInfo()), name_(model.getName()) {
+          input_info_(IE::copyInfo(model.getInputsInfo())), output_info_(IE::copyInfo(model.getOutputsInfo())), name_(model.getName()) {
         for (const auto& item : input_info_) {
             check_tensor(item.second->getTensorDesc());
             if (item.second->getPreProcess().getMeanVariant() != IE::MeanVariant::NONE)
                 throw std::runtime_error("model requires input mean preprocessing");
         }
         for (const auto& item : output_info_) check_tensor(item.second->getTensorDesc());
-        auto socket = connect_worker();
-        socket->send_frame(std::string("L"));
+        // An offline worker during DSM startup must not permanently select CPU.
+        try {
+            auto socket = connect_worker();
+            socket->send_frame(std::string("L"));
+        } catch (const std::exception& e) {
+            if (setting("SPCUDA_STRICT")) throw;
+            syslog(LOG_WARNING, "SynologyPhotos CUDA: worker unavailable at model load: %.400s", e.what());
+        }
     }
 
     IE::IInferRequestInternal::Ptr CreateInferRequestImpl(IE::InputsDataMap in, IE::OutputsDataMap out) override {
         return std::make_shared<Request>(in, out, std::static_pointer_cast<Executable>(shared_from_this()));
     }
     IE::Parameter GetMetric(const std::string& key) const override {
-        if (key == "SUPPORTED_METRICS") return Strings{"SUPPORTED_METRICS", "SUPPORTED_CONFIG_KEYS", "NETWORK_NAME", "OPTIMAL_NUMBER_OF_INFER_REQUESTS"};
+        if (key == "SUPPORTED_METRICS") return Strings{"SUPPORTED_METRICS", "SUPPORTED_CONFIG_KEYS", "NETWORK_NAME", "OPTIMAL_NUMBER_OF_INFER_REQUESTS", "SPCUDA_EXECUTION_DEVICE"};
         if (key == "SUPPORTED_CONFIG_KEYS") return Strings{};
         if (key == "NETWORK_NAME") return name_;
         if (key == "OPTIMAL_NUMBER_OF_INFER_REQUESTS") return 1u;
+        if (key == "SPCUDA_EXECUTION_DEVICE") {
+            switch (execution_.load()) {
+            case 1: return std::string("CUDA");
+            case 2: return std::string("CPU");
+            case 3: return std::string("CPU_TEST");
+            default: return std::string("NOT_RUN");
+            }
+        }
         throw std::runtime_error("unsupported metric: " + key);
     }
     void infer(const IE::BlobMap& inputs, const IE::BlobMap& outputs) {
@@ -310,6 +355,9 @@ public:
                 std::memcpy(ptr, results[i].data(), results[i].size());
             }
             retry_after_ = {};
+            if (execution_.exchange(worker_mode_) != worker_mode_)
+                syslog(LOG_INFO, "SynologyPhotos CUDA: inference executing on %s",
+                       worker_mode_ == 1 ? "NVIDIA CUDA" : "CPU test worker");
         } catch (const std::exception& e) {
             if (setting("SPCUDA_STRICT")) throw;
             retry_after_ = std::chrono::steady_clock::now() + std::chrono::seconds(10);
@@ -361,7 +409,18 @@ void Request::SetBlob(const std::string& name, const IE::Blob::Ptr& blob,
                       const IE::PreProcessInfo& info) {
     if (info.getMeanVariant() != IE::MeanVariant::NONE)
         throw std::runtime_error("request mean preprocessing is unsupported");
-    IE::IInferRequestInternal::SetBlob(name, blob, info);
+    auto it = _networkInputs.find(name);
+    if (it == _networkInputs.end()) {
+        IE::IInferRequestInternal::SetBlob(name, blob, info);
+        return;
+    }
+    auto previous = IE::copyPreProcess(it->second->getPreProcess());
+    try {
+        IE::IInferRequestInternal::SetBlob(name, blob, info);
+    } catch (...) {
+        it->second->getPreProcess() = previous;
+        throw;
+    }
 }
 
 void Request::InferImpl() {

@@ -37,13 +37,17 @@ extern "C" void* cuda_load(void* result, void* core, const void* model,
         return load(result, core, model, requested, config);
     // The original CPU/GPU configuration can contain Intel-specific options.
     // The CUDA plugin uses its own defaults; its XML properties remain intact.
+    const char* strict_value = std::getenv("SPCUDA_STRICT");
+    const bool strict = strict_value && std::string(strict_value) == "1";
     try {
         void* value = load(result, core, model, std::string("CUDA"), Config{});
-        syslog(LOG_INFO, "SynologyPhotos CUDA: network loaded on CUDA");
+        syslog(LOG_INFO, "SynologyPhotos CUDA: CUDA-capable network loaded");
         return value;
     } catch (const std::exception& e) {
+        if (strict) throw;
         syslog(LOG_ERR, "SynologyPhotos CUDA: CUDA load failed: %.500s; using CPU", e.what());
     } catch (...) {
+        if (strict) throw;
         syslog(LOG_ERR, "SynologyPhotos CUDA: CUDA load failed; using CPU");
     }
     return load(result, core, model, std::string("CPU"), requested == "CPU" ? config : Config{});

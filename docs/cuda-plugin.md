@@ -8,7 +8,7 @@ The target Photos 1.9.1-10928 package (DSM 7.2 or newer, x86-64) contains the cu
 2. The compatibility plugin serializes the network after Photos reshapes it, preserving input and output names and sizes.
 3. The local inference worker converts the static IR graph to ONNX, including group convolution, PReLU, pooling, reshape, transpose, splits, concatenation, matrix multiplication and reductions. FP16 weights and computation are promoted to FP32.
 4. ONNX Runtime executes the model with CUDAExecutionProvider; a profiling check confirms the neural-network compute operators execute on CUDA. Tensor data travels through a private Unix socket with a versioned frame protocol, bounded tensor sizes and exact input/output descriptor validation. A content-addressed LRU session cache avoids repeated model compilation and retains no idle client connections.
-5. Unsupported networks or failed requests use the original CPU implementation and log the fallback.
+5. Unsupported networks or failed requests use the original CPU implementation and log the fallback. A compatible network loaded while the worker is offline retries the worker without requiring a Photos restart.
 
 The inference container uses CUDA 12 and cuDNN 9. It requires a DSM-compatible NVIDIA driver and NVIDIA Container Toolkit. It contains no Synology binaries. GPU selection is configured when starting the worker.
 
