@@ -59,7 +59,12 @@ jobs:
           /tmp/worker-venv/bin/python tests/worker_protocol.py
           python3 -c 'from pathlib import Path; from install import registry; lib=Path("/tmp/photos/usr/lib"); Path("/tmp/real-bridge.xml").write_bytes(registry((lib/"plugins.xml").read_bytes(), lib, Path("build/libspcuda_backend.so").resolve(), True))'
           g++ -std=c++14 -O2 -Wno-deprecated-declarations -I/tmp/openvino/inference-engine/include tests/real_bridge.cpp -L/tmp/photos/usr/lib -linference_engine -ldl -pthread -o /tmp/real-bridge
-          /tmp/real-bridge /tmp/photos/models/face/detection/openvino/PNet.xml /tmp/real-bridge.xml "$PWD/build/libspcuda.so" "$SPCUDA_SOCKET"
+          mkdir -p /tmp/real-bridge-fixture
+          cp build/libspcuda.so /tmp/real-bridge-fixture/
+          g++ -std=c++14 -O2 -shared -fPIC -Wno-deprecated-declarations -I/tmp/openvino/inference-engine/include tests/real_model_fixture.cpp -L/tmp/photos/usr/lib -linference_engine -Wl,-rpath,'$ORIGIN' -o /tmp/real-bridge-fixture/model.so
+          python3 patch.py model /tmp/real-bridge-fixture/model.so /tmp/real-bridge-fixture/patched.so
+          /tmp/real-bridge /tmp/photos/models/face/detection/openvino/PNet.xml /tmp/real-bridge.xml /tmp/real-bridge-fixture/patched.so "$SPCUDA_SOCKET"
+          python3 probe.py --lib /tmp/photos/usr/lib --xml /tmp/real-bridge.xml --models /tmp/photos/models --shim "$PWD/build/libspcuda.so"
           /tmp/worker-venv/bin/python tests/compare_models.py /tmp/photos "$PWD/build/libspcuda_backend.so" --kill-worker "$worker"
       - name: Test installer and rollback on official package files
         run: sudo python3 tests/install_integration.py /tmp/photos "$PWD/build/libspcuda.so" "$PWD/build/libspcuda_backend.so"
@@ -103,4 +108,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="v0.3.1-alpha.${GITHUB_RUN_NUMBER}"
-          gh release create "$tag" --target "$GITHUB_SHA" --prerelease --title "Synology Photos CUDA $tag" --notes "Includes the native legacy inference plugin and NVIDIA CUDA worker. Official model numerical parity, dynamic shapes, external buffers, asynchronous inference, worker protocol, deployment container, disconnect recovery and interrupted installation recovery tested without physical GPU hardware. Hardware end-to-end testing pending." dist/synology-photos-cuda-x86_64.tar.gz dist/SHA256SUMS
+          gh release create "$tag" --target "$GITHUB_SHA" --prerelease --title "Synology Photos CUDA $tag" --notes "Includes the native legacy inference plugin and NVIDIA CUDA worker. Official model numerical parity, dynamic shapes, external buffers, patched ELF dynamic relocation, real Inference Engine dispatch ABI, worker reconnection, deployment container, package fingerprints and installation recovery tested without physical GPU hardware. Hardware end-to-end testing pending." dist/synology-photos-cuda-x86_64.tar.gz dist/SHA256SUMS

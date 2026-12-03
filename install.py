@@ -146,13 +146,16 @@ def prepare(lib, plugin, shim, snapshot=None):
     return changes
 
 
-def preflight(root, lib, plugin, user):
+def preflight(root, lib, plugin, user, shim):
     with tempfile.TemporaryDirectory(prefix="spcuda-check-") as temp:
         path = pathlib.Path(temp)
         path.chmod(0o755)
         test_plugin = path / PLUGIN
         test_plugin.write_bytes(plugin.read_bytes())
         test_plugin.chmod(0o644)
+        test_shim = path / LIBRARY
+        test_shim.write_bytes(shim.read_bytes())
+        test_shim.chmod(0o644)
         script = path / "probe.py"
         shutil.copyfile(BASE / "probe.py", script)
         script.chmod(0o644)
@@ -160,7 +163,8 @@ def preflight(root, lib, plugin, user):
         xml.write_bytes(registry((lib / "plugins.xml").read_bytes(), lib, test_plugin, True))
         xml.chmod(0o644)
         cmd = [sys.executable, str(script), "--lib", str(lib),
-               "--xml", str(xml), "--models", str(root / "models")]
+               "--xml", str(xml), "--models", str(root / "models"),
+               "--shim", str(test_shim)]
         env = os.environ.copy()
         env.pop("SPCUDA_TEST_CPU", None)
         env.pop("SPCUDA_SOCKET", None)
@@ -350,7 +354,9 @@ def install(args, root, lib, backup):
     with tempfile.TemporaryDirectory(prefix="spcuda-plan-") as temp:
         candidate = pathlib.Path(temp) / PLUGIN
         candidate.write_bytes(changes[lib / PLUGIN])
-        preflight(root, lib, candidate, args.service_user)
+        candidate_shim = pathlib.Path(temp) / LIBRARY
+        candidate_shim.write_bytes(changes[lib / LIBRARY])
+        preflight(root, lib, candidate, args.service_user, candidate_shim)
     backup.parent.mkdir(parents=True, exist_ok=True)
     running = service_running()
     manifest = save_backup(lib, backup, snapshot, changes, running)
@@ -458,7 +464,7 @@ def main():
     if args.action == "check":
         verify_compatibility(root, args.compatibility)
         prepare(lib, args.plugin.resolve(), args.shim.resolve())
-        preflight(root, lib, args.plugin.resolve(), args.service_user)
+        preflight(root, lib, args.plugin.resolve(), args.service_user, args.shim.resolve())
         return
     if args.action == "status":
         if not backup.exists():

@@ -12,7 +12,7 @@
 namespace IE = InferenceEngine;
 using Config = std::map<std::string, std::string>;
 using Load = IE::ExecutableNetwork (*)(IE::Core*, const IE::CNNNetwork&, const std::string&, const Config&);
-constexpr const char* symbol = "_ZN15InferenceEngine4Core11CudaNetworkERKNS_10CNNNetworkERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEERKSt3mapIS9_S9_St4lessIS9_ESaISt4pairISA_S9_EEE";
+constexpr const char* symbol = "spcuda_test_load";
 
 static void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
@@ -51,7 +51,7 @@ static void parity(IE::ExecutableNetwork& net, const std::map<std::string, std::
 
 int main(int argc, char** argv) {
     try {
-        require(argc == 5, "usage: real_bridge XML PLUGINS SHIM SOCKET");
+        require(argc == 5, "usage: real_bridge XML PLUGINS PATCHED_MODEL_FIXTURE SOCKET");
         IE::Core core(argv[2]);
         auto model = core.ReadNetwork(argv[1]);
         for (auto& item : model.getInputsInfo()) item.second->setPrecision(IE::Precision::FP32);
@@ -61,7 +61,7 @@ int main(int argc, char** argv) {
         void* shim = dlopen(argv[3], RTLD_NOW | RTLD_LOCAL);
         if (!shim) throw std::runtime_error(dlerror());
         auto load = reinterpret_cast<Load>(dlsym(shim, symbol));
-        require(load != nullptr, "adapter symbol unavailable");
+        require(load != nullptr, "patched model fixture symbol unavailable");
         setenv("SPCUDA_STRICT", "1", 1);
         setenv("SPCUDA_SOCKET", argv[4], 1);
         {
@@ -90,7 +90,7 @@ int main(int argc, char** argv) {
                     "existing network did not recover worker acceleration");
         }
         dlclose(shim);
-        std::cout << "PASS real Inference Engine bridge ABI, strict failure and offline-start recovery\n";
+        std::cout << "PASS patched model dynamic relocation, real Inference Engine bridge ABI, strict failure and offline-start recovery\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

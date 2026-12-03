@@ -156,8 +156,13 @@ def main():
     ap.add_argument("--xml", type=Path, required=True)
     ap.add_argument("--models", type=Path, required=True)
     ap.add_argument("--device", default="CUDA", choices=["CUDA", "CPU"])
+    ap.add_argument("--shim", type=Path, help="validate dynamic loading of the native dispatch library")
     args = ap.parse_args()
     api = API(args.lib / "libinference_engine_c_api.so")
+    if args.shim:
+        shim = C.CDLL(str(args.shim.resolve(strict=True)), mode=C.RTLD_LOCAL)
+        getattr(shim, "_ZN15InferenceEngine4Core11CudaNetworkERKNS_10CNNNetworkERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEERKSt3mapIS9_S9_St4lessIS9_ESaISt4pairISA_S9_EEE")
+        print("PASS native dispatch library dynamic loading", flush=True)
     with ExitStack() as stack:
         core = api.alloc(stack, "core", "core_create", str(args.xml).encode())
         for path in models(args.models):
