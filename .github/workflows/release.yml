@@ -62,6 +62,8 @@ jobs:
       - name: Build and exercise the deployment container
         run: |
           docker build -t spcuda-release-test backend
+          # All CUDA user-space dependencies must resolve inside the image.
+          docker run --rm --network none --entrypoint sh spcuda-release-test -ec 'f=$(find /usr/local/lib -name libonnxruntime_providers_cuda.so -print -quit); test -n "$f"; ldd "$f" > /tmp/cuda-deps; cat /tmp/cuda-deps; if grep "not found" /tmp/cuda-deps | grep -v "libcuda.so.1"; then exit 1; fi'
           sudo install -d -m 0755 -o root -g "$(id -g)" /tmp/spcuda-container
           docker run -d --name spcuda-release-test --network none --security-opt no-new-privileges --cap-drop ALL --cap-add CHOWN -v /tmp/spcuda-container:/test spcuda-release-test --cpu-test --socket /test/worker.sock --gid "$(id -g)"
           trap 'docker logs spcuda-release-test || true; docker rm -f spcuda-release-test || true' EXIT
@@ -69,13 +71,14 @@ jobs:
           for i in $(seq 1 60); do if [ -S "$SPCUDA_SOCKET" ]; then break; fi; sleep 1; done
           test -S "$SPCUDA_SOCKET"
           /tmp/worker-venv/bin/python tests/worker_protocol.py
+          LD_LIBRARY_PATH=/tmp/photos/usr/lib SPCUDA_TEST_CPU=1 SPCUDA_STRICT=1 /tmp/worker-venv/bin/python tests/compare_models.py /tmp/photos "$PWD/build/libspcuda_backend.so"
           # The production worker must reject missing GPU hardware instead of
           # creating a socket backed by the CPU provider.
           if docker run --rm --network none spcuda-release-test --check-only > /tmp/no-gpu.log 2>&1; then
             echo "CUDA startup unexpectedly passed without GPU access" >&2; exit 1
           fi
           cat /tmp/no-gpu.log
-          grep -E 'required execution provider failed to initialize|required execution provider unavailable|CUDA startup calculation failed|CUDA failure|CUDA error' /tmp/no-gpu.log
+          grep -E 'NVIDIA CUDA driver library is unavailable|NVIDIA CUDA driver initialization failed|NVIDIA CUDA device enumeration failed|NVIDIA CUDA device [0-9]+ unavailable' /tmp/no-gpu.log
       - name: Package
         run: |
           mkdir -p dist/stage/docs dist/stage/backend

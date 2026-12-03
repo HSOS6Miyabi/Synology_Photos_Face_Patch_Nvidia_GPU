@@ -11,7 +11,8 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
-from worker import recv, send, tensor_bytes, validate_profile
+from worker import check_cuda_device, recv, send, tensor_bytes, validate_profile
+from unittest.mock import patch
 
 
 def graph(factor):
@@ -126,7 +127,14 @@ def main():
         pass
     else:
         raise AssertionError("incorrect execution provider accepted")
-    print("PASS wire protocol, cache hit/eviction, concurrent clients and malformed frames")
+    with patch("worker.ctypes.CDLL", side_effect=OSError("driver missing")):
+        try:
+            check_cuda_device(0)
+        except RuntimeError as exc:
+            assert "driver library is unavailable" in str(exc)
+        else:
+            raise AssertionError("missing CUDA driver accepted")
+    print("PASS wire protocol, cache hit/eviction, concurrent clients, malformed frames and driver validation")
 
 
 if __name__ == "__main__":

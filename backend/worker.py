@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Local, bounded Unix-socket inference service."""
 import argparse
+import ctypes
 from collections import OrderedDict
 import fcntl
 import hashlib
@@ -110,6 +111,27 @@ def bind_tensors(desc, aliases, metadata):
     return mapping
 
 
+def check_cuda_device(device):
+    # Check the driver before constructing an ONNX Runtime CUDA session.
+    try:
+        driver = ctypes.CDLL("libcuda.so.1")
+    except OSError as exc:
+        raise RuntimeError("NVIDIA CUDA driver library is unavailable") from exc
+    driver.cuInit.argtypes = [ctypes.c_uint]
+    driver.cuInit.restype = ctypes.c_int
+    driver.cuDeviceGetCount.argtypes = [ctypes.POINTER(ctypes.c_int)]
+    driver.cuDeviceGetCount.restype = ctypes.c_int
+    result = driver.cuInit(0)
+    if result != 0:
+        raise RuntimeError("NVIDIA CUDA driver initialization failed: %d" % result)
+    count = ctypes.c_int()
+    result = driver.cuDeviceGetCount(ctypes.byref(count))
+    if result != 0:
+        raise RuntimeError("NVIDIA CUDA device enumeration failed: %d" % result)
+    if not 0 <= device < count.value:
+        raise RuntimeError("NVIDIA CUDA device %d unavailable; detected %d" % (device, count.value))
+
+
 class Backend:
     def __init__(self, cpu=False, device=0, cache_size=6, gpu_memory_mib=512):
         if device < 0 or not 1 <= cache_size <= 64 or gpu_memory_mib < 64:
@@ -123,6 +145,7 @@ class Backend:
         self.active = {}
         self.lock = threading.Condition()
         if not cpu:
+            check_cuda_device(device)
             # A registered provider alone does not demonstrate access to a CUDA device.
             graph = H.make_graph(
                 [H.make_node("MatMul", ["a", "b"], ["c"])], "cuda_health",
