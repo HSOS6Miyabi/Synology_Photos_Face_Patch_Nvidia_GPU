@@ -73,6 +73,7 @@ class Backend:
                 return self.cache[key]
             model, inputs, outputs = convert(xml, weights)
             opts = ort.SessionOptions()
+            opts.log_severity_level = 3
             opts.intra_op_num_threads = 2
             opts.inter_op_num_threads = 1
             if not self.cpu:
