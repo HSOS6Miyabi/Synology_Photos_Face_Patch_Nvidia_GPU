@@ -113,8 +113,8 @@ def preflight(root, lib, plugin, user):
         cmd = [sys.executable, str(BASE / "probe.py"), "--lib", str(lib),
                "--xml", str(xml), "--models", str(root / "models")]
         env = os.environ.copy()
-    env.pop("SPCUDA_TEST_CPU", None)
-    env["SPCUDA_STRICT"] = "1"
+        env.pop("SPCUDA_TEST_CPU", None)
+        env["SPCUDA_STRICT"] = "1"
         env["LD_LIBRARY_PATH"] = str(lib) + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
         if user:
             pwd.getpwnam(user)
