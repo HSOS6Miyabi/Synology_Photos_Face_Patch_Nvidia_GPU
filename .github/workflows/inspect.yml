@@ -14,6 +14,8 @@ jobs:
           set -euxo pipefail
           curl -fL --retry 2 https://global.download.synology.com/download/Package/spk/SynologyPhotos/1.9.1-10928/SynologyPhotos-x86_64-1.9.1-10928.spk -o photos.spk
           mkdir spk pkg
+          file photos.spk
+          xxd -l 128 photos.spk
           tar xf photos.spk -C spk
           tar xf spk/package.tgz -C pkg
           find pkg -iname '*openvino*' -o -iname '*inference_engine*' -o -iname '*plugins.xml' -o -iname '*model*.so*' -o -iname '*platform*.so*' -o -iname '*.xml' -o -iname '*.icd'
