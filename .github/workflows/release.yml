@@ -2,7 +2,7 @@ name: Build, test and release
 on:
   push:
     branches: [main]
-    paths-ignore: ['.github/workflows/inspect.yml']
+    paths-ignore: ['.github/workflows/inspect.yml', 'docs/**']
   workflow_dispatch:
 permissions:
   contents: write
@@ -12,10 +12,10 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - name: Build and exercise ABI adapter
+      - name: Test dispatch adapter
         run: |
           make -j2
           make test
@@ -30,22 +30,37 @@ jobs:
           mkdir /tmp/spk /tmp/photos
           /tmp/synoxtract -i /tmp/photos.spk -d /tmp/spk
           tar xf /tmp/spk/package.tgz -C /tmp/photos
-      - name: Verify actual package patch and runtime ABI
+      - name: Build compatible native plugin
         run: |
-          python3 patch.py inspect /tmp/photos/usr/lib/libsynophoto-plugin-model.so
+          git clone --depth 1 --branch 2021.4 https://github.com/openvinotoolkit/openvino.git /tmp/openvino
+          bash scripts/build_backend.sh /tmp/openvino /tmp/photos/usr/lib
+          LD_LIBRARY_PATH=/tmp/photos/usr/lib ldd -r build/libspcuda_backend.so
+      - name: Verify official package and worker integration
+        run: |
           python3 patch.py platform /tmp/photos/usr/lib/libsynophoto-plugin-platform.so /tmp/platform-patched.so
           python3 patch.py model /tmp/photos/usr/lib/libsynophoto-plugin-model.so /tmp/model-patched.so
-          python3 -c 'from patch import ELF,IE_LOAD,CUDA_LOAD; from pathlib import Path; ELF(Path("/tmp/photos/usr/lib/libinference_engine.so").read_bytes()).symbol(IE_LOAD,True); ELF(Path("/tmp/model-patched.so").read_bytes()).symbol(CUDA_LOAD,False)'
-          LD_LIBRARY_PATH=/tmp/photos/usr/lib python3 probe.py --lib /tmp/photos/usr/lib --xml /tmp/photos/usr/lib/plugins.xml --models /tmp/photos/models --device CPU
-      - name: Build DSM-compatible adapter
+          python3 -m venv /tmp/worker-venv
+          /tmp/worker-venv/bin/pip install 'numpy==1.26.4' 'onnx==1.16.2' 'onnxruntime==1.20.1'
+          export LD_LIBRARY_PATH=/tmp/photos/usr/lib
+          export SPCUDA_SOCKET=/tmp/spcuda.sock
+          export SPCUDA_TEST_CPU=1 SPCUDA_STRICT=1
+          /tmp/worker-venv/bin/python backend/worker.py --socket "$SPCUDA_SOCKET" --cpu-test > /tmp/worker.log 2>&1 &
+          worker=$!
+          trap 'kill "$worker" 2>/dev/null || true; cat /tmp/worker.log' EXIT
+          for i in $(seq 1 60); do if [ -S "$SPCUDA_SOCKET" ]; then break; fi; sleep 1; done
+          test -S "$SPCUDA_SOCKET"
+          /tmp/worker-venv/bin/python tests/compare_models.py /tmp/photos "$PWD/build/libspcuda_backend.so"
+      - name: Build DSM-compatible release
         run: |
-          docker run --rm -v "$PWD:/src" -w /src quay.io/pypa/manylinux2014_x86_64 bash -c 'make clean && make -j2'
+          docker run --rm -v "$PWD:/src" -v /tmp/openvino:/sdk:ro -v /tmp/photos:/photos:ro -w /src quay.io/pypa/manylinux2014_x86_64 bash -c 'make clean && make -j2 && bash scripts/build_backend.sh /sdk /photos/usr/lib'
           readelf -V build/libspcuda.so
+          readelf -V build/libspcuda_backend.so
       - name: Package
         run: |
-          mkdir -p dist/stage/docs
-          cp build/libspcuda.so install.py patch.py probe.py README.md LICENSE dist/stage/
+          mkdir -p dist/stage/docs dist/stage/backend
+          cp build/libspcuda.so build/libspcuda_backend.so install.py patch.py probe.py README.md LICENSE dist/stage/
           cp docs/cuda-plugin.md dist/stage/docs/
+          cp backend/{Dockerfile,requirements.txt,worker.py,ir_onnx.py,start-worker.sh} dist/stage/backend/
           tar -C dist/stage -czf dist/synology-photos-cuda-x86_64.tar.gz .
           (cd dist && sha256sum synology-photos-cuda-x86_64.tar.gz > SHA256SUMS)
       - uses: actions/upload-artifact@v4
@@ -59,5 +74,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag="v0.1.0-alpha.${GITHUB_RUN_NUMBER}"
-          gh release create "$tag" --target "$GITHUB_SHA" --prerelease --title "Synology Photos CUDA adapter $tag" --notes "Experimental adapter for Photos 1.9.1-10928. Requires an ABI-compatible CUDA plugin and DSM NVIDIA driver. Hardware end-to-end testing pending." dist/synology-photos-cuda-x86_64.tar.gz dist/SHA256SUMS
+          tag="v0.2.0-alpha.${GITHUB_RUN_NUMBER}"
+          gh release create "$tag" --target "$GITHUB_SHA" --prerelease --title "Synology Photos CUDA $tag" --notes "Includes the native legacy inference plugin and NVIDIA CUDA worker. Original model numerical parity tested using the worker CPU test mode. Hardware end-to-end testing pending." dist/synology-photos-cuda-x86_64.tar.gz dist/SHA256SUMS
