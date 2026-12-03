@@ -129,7 +129,7 @@ class ELF:
         _, info, _, addr, length = self.symbol(name, True)
         if info & 15 != 2:
             raise ValueError("expected a function: " + name.decode())
-        code = b"\xb8" + struct.pack("<I", value) + b"\xc3"
+        code = b"\x31\xc0" + (b"\xff\xc0" if value else b"") + b"\xc3"
         pos = self.offset(addr, min(length, 10), True)
         prefix = 4 if self.data[pos:pos+4] == b"\xf3\x0f\x1e\xfa" else 0
         if length < prefix + len(code):
