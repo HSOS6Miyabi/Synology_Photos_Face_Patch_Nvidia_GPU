@@ -5,7 +5,7 @@ on:
     paths: ['.github/workflows/inspect.yml']
 jobs:
   inspect:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     timeout-minutes: 10
     steps:
       - name: Download and inspect
@@ -16,7 +16,12 @@ jobs:
           mkdir spk pkg
           file photos.spk
           xxd -l 128 photos.spk
-          tar xf photos.spk -C spk
+          git clone https://github.com/prt1999/SynoXtract.git extractor
+          git -C extractor checkout 158aa98995282b1da809a83318e26b2fcc878e69
+          sudo apt-get update -qq
+          sudo apt-get install -y libsodium-dev libmsgpack-cxx-dev
+          g++ -std=c++17 -O2 -DMSGPACK_NO_BOOST extractor/main.cpp -lsodium -o synoxtract
+          ./synoxtract -i photos.spk -d spk
           tar xf spk/package.tgz -C pkg
           find pkg -iname '*openvino*' -o -iname '*inference_engine*' -o -iname '*plugins.xml' -o -iname '*model*.so*' -o -iname '*platform*.so*' -o -iname '*.xml' -o -iname '*.icd'
           for f in pkg/usr/lib/libsynophoto-plugin-{model,platform}.so pkg/usr/lib/libopenvino.so* pkg/usr/lib/libinference_engine.so*; do
