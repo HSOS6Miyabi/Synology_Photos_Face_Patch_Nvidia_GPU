@@ -413,7 +413,9 @@ void Request::SetBlob(const std::string& name, const IE::Blob::Ptr& source) {
     auto destination = allocate(info->getTensorDesc());
     auto previous = _deviceInputs[name];
     auto previous_preproc = _preProcData.find(name);
-    auto saved = previous_preproc == _preProcData.end() ? nullptr : previous_preproc->second;
+    const bool had_preproc = previous_preproc != _preProcData.end();
+    decltype(_preProcData)::mapped_type saved;
+    if (had_preproc) saved = previous_preproc->second;
     // Create a fresh preprocessor so an unsuccessful SetBlob cannot mutate the old ROI.
     _preProcData.erase(name);
     _deviceInputs[name] = destination;
@@ -423,7 +425,7 @@ void Request::SetBlob(const std::string& name, const IE::Blob::Ptr& source) {
     } catch (...) {
         _deviceInputs[name] = previous;
         _preProcData.erase(name);
-        if (saved) _preProcData.emplace(name, saved);
+        if (had_preproc) _preProcData.emplace(name, saved);
         throw;
     }
 }
