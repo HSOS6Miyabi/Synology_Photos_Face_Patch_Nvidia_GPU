@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""Run inference on the original Inference Engine C API and CUDA plugin."""
+import argparse
+import ctypes as C
+import math
+from pathlib import Path
+from contextlib import ExitStack
+
+P = C.c_void_p
+PP = C.POINTER(P)
+S = C.c_char_p
+Z = C.c_size_t
+I = C.c_int
+
+
+class API:
+    def __init__(self, lib):
+        self.lib = C.CDLL(str(lib), mode=C.RTLD_GLOBAL)
+        self.bind("ie_core_create", [S, PP])
+        self.bind("ie_core_read_network", [P, S, S, PP])
+        self.bind("ie_core_load_network", [P, P, S, P, PP])
+        self.bind("ie_exec_network_create_infer_request", [P, PP])
+        self.bind("ie_infer_request_infer", [P])
+        self.bind("ie_infer_request_get_blob", [P, S, PP])
+        self.bind("ie_blob_byte_size", [P, C.POINTER(I)])
+        self.bind("ie_blob_get_buffer", [P, PP])
+        for kind in ("input", "output"):
+            self.bind("ie_network_get_" + kind + "s_number", [P, C.POINTER(Z)])
+            self.bind("ie_network_get_" + kind + "_name", [P, Z, PP])
+            self.bind("ie_network_set_" + kind + "_precision", [P, S, I])
+        for name in ("core", "network", "exec_network", "infer_request", "blob", "network_name"):
+            self.bind("ie_" + name + "_free", [PP], None)
+
+    def bind(self, name, args, result=I):
+        fn = getattr(self.lib, name)
+        fn.argtypes, fn.restype = args, result
+
+    def call(self, name, *args):
+        result = getattr(self.lib, "ie_" + name)(*args)
+        if result != 0:
+            raise RuntimeError("%s failed (status %s)" % (name, result))
+
+    def alloc(self, stack, kind, function, *args):
+        obj = P()
+        self.call(function, *args, C.byref(obj))
+        if not obj:
+            raise RuntimeError(function + " returned a null handle")
+        stack.callback(getattr(self.lib, "ie_" + kind + "_free"), C.byref(obj))
+        return obj
+
+    def names(self, network, kind):
+        count = Z()
+        self.call("network_get_" + kind + "s_number", network, C.byref(count))
+        if not 0 < count.value < 1000:
+            raise RuntimeError("invalid tensor count")
+        out = []
+        for idx in range(count.value):
+            with ExitStack() as stack:
+                name = self.alloc(stack, "network_name", "network_get_" + kind + "_name", network, idx)
+                out.append(C.string_at(name))
+        return out
+
+    def buffer(self, stack, request, name):
+        blob = self.alloc(stack, "blob", "infer_request_get_blob", request, name)
+        size, ptr = I(), P()
+        self.call("blob_byte_size", blob, C.byref(size))
+        self.call("blob_get_buffer", blob, C.byref(ptr))
+        if not ptr or size.value <= 0 or size.value % 4:
+            raise RuntimeError("invalid FP32 tensor buffer")
+        return ptr, size.value
+
+    def infer(self, core, path, device):
+        with ExitStack() as stack:
+            network = self.alloc(stack, "network", "core_read_network", core, str(path).encode(), b"")
+            inputs, outputs = self.names(network, "input"), self.names(network, "output")
+            for kind, names in (("input", inputs), ("output", outputs)):
+                for name in names:
+                    self.call("network_set_" + kind + "_precision", network, name, 10)
+            executable = self.alloc(stack, "exec_network", "core_load_network", core, network, device.encode(), None)
+            request = self.alloc(stack, "infer_request", "exec_network_create_infer_request", executable)
+            for name in inputs:
+                with ExitStack() as buf:
+                    ptr, size = self.buffer(buf, request, name)
+                    C.memset(ptr, 0, size)
+            self.call("infer_request_infer", request)
+            for name in outputs:
+                with ExitStack() as buf:
+                    ptr, size = self.buffer(buf, request, name)
+                    values = C.cast(ptr, C.POINTER(C.c_float))
+                    if not all(math.isfinite(values[i]) for i in range(size//4)):
+                        raise RuntimeError("non-finite inference output: " + name.decode())
+            print("PASS %s: %s" % (device, path), flush=True)
+
+
+def models(root):
+    selected = sorted(p for p in root.rglob("*.xml")
+                      if ("openvino" in p.parts or p.name == "cpu_model.xml")
+                      and not p.stem.endswith("_gpu") and p.with_suffix(".bin").is_file())
+    if not selected:
+        raise RuntimeError("no original OpenVINO CPU models found")
+    return selected
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--lib", type=Path, required=True)
+    ap.add_argument("--xml", type=Path, required=True)
+    ap.add_argument("--models", type=Path, required=True)
+    ap.add_argument("--device", default="CUDA", choices=["CUDA", "CPU"])
+    args = ap.parse_args()
+    api = API(args.lib / "libinference_engine_c_api.so")
+    with ExitStack() as stack:
+        core = api.alloc(stack, "core", "core_create", str(args.xml).encode())
+        for path in models(args.models):
+            api.infer(core, path, args.device)
+
+
+if __name__ == "__main__":
+    main()
