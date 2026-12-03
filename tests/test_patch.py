@@ -7,6 +7,8 @@ import subprocess
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
+from unittest.mock import patch
+import install
 
 from patch import ELF, IE_LOAD, CUDA_LOAD, PLATFORM, platform_patch, model_patch
 from install import registry, prepare, atomic, digest, verify, restore
@@ -96,6 +98,53 @@ print(buf.value.decode())
         verify(self.path, manifest, "original")
         with self.assertRaises(ValueError):
             verify(self.path, manifest, "installed")
+
+
+class ServiceTest(unittest.TestCase):
+    @staticmethod
+    def result(code=0, status=None, **extra):
+        import json
+        out = "" if status is None and not extra else json.dumps(dict(status=status, **extra))
+        return subprocess.CompletedProcess([], code, stdout=out, stderr="")
+
+    def test_package_states(self):
+        for code, status, expected in (
+            (0, "running", "running"),
+            (17, "stop", "stopped"),
+            (55, "starting", "transition"),
+            (0, "stopping", "transition"),
+            (0, "broken", "failed"),
+            (150, "broken", "failed"),
+            (3, None, "stopped"),
+            (0, None, "running"),
+        ):
+            with patch.object(install.subprocess, "run", return_value=self.result(code, status)):
+                self.assertEqual(install.package_state(), expected)
+
+    def test_stop_failed_package(self):
+        with patch.object(install.subprocess, "run", side_effect=[
+            self.result(16, "start_failed"),
+            self.result(0, "stop", success=True),
+            self.result(17, "stop"),
+        ]) as run:
+            install.service("stop")
+            self.assertEqual(run.call_args_list[1].args[0], [install.SYNOPKG, "stop", "SynologyPhotos"])
+
+    def test_service_transition_and_false_success(self):
+        with patch.object(install.subprocess, "run", side_effect=[
+            self.result(55, "starting"),
+            self.result(0, "running"),
+            self.result(0, "stop", success=True),
+            self.result(0, "stopping"),
+            self.result(17, "stop"),
+        ]), patch.object(install.time, "sleep"):
+            install.service("stop")
+        with patch.object(install.subprocess, "run", side_effect=[
+            self.result(17, "stop"),
+            self.result(0, "start_failed", success=False, error={"code": 272}),
+        ]):
+            with self.assertRaises(RuntimeError):
+                install.service("start")
 
 
 if __name__ == "__main__":

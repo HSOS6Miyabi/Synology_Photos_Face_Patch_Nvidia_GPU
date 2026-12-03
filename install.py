@@ -180,29 +180,74 @@ def preflight(root, lib, plugin, user, shim):
 SYNOPKG = "/usr/syno/bin/synopkg"
 
 
-def service_running():
+def package_state():
     result = subprocess.run([SYNOPKG, "status", "SynologyPhotos"],
                             capture_output=True, text=True, timeout=30)
+    try:
+        doc = json.loads(result.stdout)
+        status = doc.get("status") if isinstance(doc, dict) else None
+    except (ValueError, TypeError):
+        status = None
+    if status in ("starting", "stopping", "start_pending", "stop_pending"):
+        return "transition"
+    if status in ("running", "started") and result.returncode == 0:
+        return "running"
+    if status in ("stop", "stopped") and result.returncode in (0, 3, 7, 17):
+        return "stopped"
+    if status is not None:
+        # A failed or broken package must be explicitly stopped before its
+        # files are restored. Never infer that it is inactive from an error.
+        return "failed"
     if result.returncode == 0:
-        return True
+        return "running"
     if result.returncode in (3, 17):
-        return False
-    raise RuntimeError("unknown Photos package state (%d): %s" %
-                       (result.returncode, (result.stdout + result.stderr).strip()))
+        return "stopped"
+    if result.returncode == 55:
+        return "transition"
+    return "failed"
+
+
+def service_running():
+    state = package_state()
+    if state not in ("running", "stopped"):
+        raise RuntimeError("Photos is not in a stable running or stopped state: " + state)
+    return state == "running"
 
 
 def service(action):
-    desired = action == "start"
-    if service_running() == desired:
+    if action not in ("start", "stop"):
+        raise ValueError("invalid package service action")
+    desired = "running" if action == "start" else "stopped"
+    deadline = time.monotonic() + 180
+    current = package_state()
+    while current == "transition" and time.monotonic() < deadline:
+        time.sleep(1)
+        current = package_state()
+    if current == desired:
         return
-    subprocess.run([SYNOPKG, action, "SynologyPhotos"], check=True, timeout=180)
+    if current == "transition":
+        raise RuntimeError("Photos package transition did not finish")
+    result = subprocess.run([SYNOPKG, action, "SynologyPhotos"],
+                            capture_output=True, text=True, timeout=180)
+    if result.returncode:
+        raise RuntimeError("Photos package %s failed (%d): %s" %
+                           (action, result.returncode, (result.stdout + result.stderr).strip()))
+    try:
+        doc = json.loads(result.stdout)
+    except ValueError:
+        doc = None
+    if isinstance(doc, dict) and (doc.get("success") is False or
+                                  isinstance(doc.get("error"), dict) and doc["error"].get("code", 0) != 0):
+        raise RuntimeError("Photos package %s failed: %s" % (action, result.stdout.strip()))
     deadline = time.monotonic() + 180
     while time.monotonic() < deadline:
-        if service_running() == desired:
+        current = package_state()
+        if current == desired:
             return
+        if current == "failed" and action == "start":
+            raise RuntimeError("Photos failed to start")
         time.sleep(1)
     raise RuntimeError("Photos did not reach requested service state: " + action)
-
 
 def file_digest(path):
     if path.is_symlink():
@@ -404,7 +449,15 @@ def uninstall(lib, backup, recover=False):
     doc = manifest_document(backup)
     # Recovery of an interrupted transaction uses its saved service state.
     # A deliberate uninstall preserves the current state instead.
-    running = doc.get("was_running", True) if recover and doc.get("phase") in ("installing", "restoring") else service_running()
+    if recover and doc.get("phase") in ("installing", "restoring"):
+        running = doc.get("was_running", True)
+    else:
+        try:
+            running = service_running()
+        except RuntimeError:
+            if not recover:
+                raise
+            running = doc.get("was_running", True)
     if "files" in doc:
         update_transaction(backup, "restoring", running)
     service("stop")
