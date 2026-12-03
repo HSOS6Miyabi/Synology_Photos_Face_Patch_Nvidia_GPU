@@ -36,9 +36,15 @@ jobs:
           GIT_LFS_SKIP_SMUDGE=1 git clone --depth 1 --branch 2021.4 https://github.com/openvinotoolkit/openvino.git /tmp/openvino
           bash scripts/build_backend.sh /tmp/openvino /tmp/photos/usr/lib
           LD_LIBRARY_PATH=/tmp/photos/usr/lib ldd -r build/libspcuda_backend.so
+      - name: Download official DSM 7.2 x86-64 toolchain
+        run: |
+          curl -fLsS --retry 3 'https://global.synologydownload.com/download/ToolChain/toolchain/7.2-72806/Intel%20x86%20Linux%204.4.180%20%28Apollolake%29/apollolake-gcc1220_glibc236_x86_64-GPL.txz' -o /tmp/dsm-toolchain.txz
+          echo '025b1c0f16bac1bd2e369b0012ce2b3c310c740c7a00a2b3cf92c3f982347bb0  /tmp/dsm-toolchain.txz' | sha256sum -c -
+          mkdir /tmp/dsm-toolchain
+          tar xf /tmp/dsm-toolchain.txz -C /tmp/dsm-toolchain
       - name: Build DSM-compatible release
         run: |
-          docker run --rm -v "$PWD:/src" -v /tmp/openvino:/sdk:ro -v /tmp/photos:/photos:ro -w /src debian:12 bash -c 'set -e; apt-get update -qq; apt-get install -y -qq --no-install-recommends g++ make; make clean && make -j2 && bash scripts/build_backend.sh /sdk /photos/usr/lib; rm build/libinference_engine.so'
+          docker run --rm -v "$PWD:/src" -v /tmp/openvino:/sdk:ro -v /tmp/photos:/photos:ro -w /src debian:12 bash -c 'set -e; apt-get update -qq; apt-get install -y -qq --no-install-recommends g++ make; make clean && make -j2 && bash scripts/build_backend.sh /sdk /photos/usr/lib; rm build/libinference_engine.so; g++ -std=c++14 -O2 -Wno-deprecated-declarations -I/sdk/inference-engine/include tests/real_bridge.cpp -L/photos/usr/lib -linference_engine -ldl -pthread -o build/real-bridge; g++ -std=c++14 -O2 -shared -fPIC -Wno-deprecated-declarations -I/sdk/inference-engine/include tests/real_model_fixture.cpp -L/photos/usr/lib -linference_engine -Wl,-rpath,\$ORIGIN -o build/real-model-fixture.so'
           readelf -d build/libspcuda_backend.so
           LD_LIBRARY_PATH=/tmp/photos/usr/lib ldd -r build/libspcuda_backend.so
           LD_LIBRARY_PATH=/tmp/photos/usr/lib python3 -c 'import ctypes; ctypes.CDLL("build/libspcuda_backend.so")'
@@ -58,12 +64,10 @@ jobs:
           test -S "$SPCUDA_SOCKET"
           /tmp/worker-venv/bin/python tests/worker_protocol.py
           python3 -c 'from pathlib import Path; from install import registry; lib=Path("/tmp/photos/usr/lib"); Path("/tmp/real-bridge.xml").write_bytes(registry((lib/"plugins.xml").read_bytes(), lib, Path("build/libspcuda_backend.so").resolve(), True))'
-          g++ -std=c++14 -O2 -Wno-deprecated-declarations -I/tmp/openvino/inference-engine/include tests/real_bridge.cpp -L/tmp/photos/usr/lib -linference_engine -ldl -pthread -o /tmp/real-bridge
           mkdir -p /tmp/real-bridge-fixture
           cp build/libspcuda.so /tmp/real-bridge-fixture/
-          g++ -std=c++14 -O2 -shared -fPIC -Wno-deprecated-declarations -I/tmp/openvino/inference-engine/include tests/real_model_fixture.cpp -L/tmp/photos/usr/lib -linference_engine -Wl,-rpath,'$ORIGIN' -o /tmp/real-bridge-fixture/model.so
-          python3 patch.py model /tmp/real-bridge-fixture/model.so /tmp/real-bridge-fixture/patched.so
-          /tmp/real-bridge /tmp/photos/models/face/detection/openvino/PNet.xml /tmp/real-bridge.xml /tmp/real-bridge-fixture/patched.so "$SPCUDA_SOCKET"
+          python3 patch.py model build/real-model-fixture.so /tmp/real-bridge-fixture/patched.so
+          bash scripts/test_dsm_runtime.sh /tmp/dsm-toolchain /tmp/photos/usr/lib "$PWD/build/real-bridge" /tmp/photos/models/face/detection/openvino/PNet.xml /tmp/real-bridge.xml /tmp/real-bridge-fixture/patched.so "$SPCUDA_SOCKET"
           python3 probe.py --lib /tmp/photos/usr/lib --xml /tmp/real-bridge.xml --models /tmp/photos/models --shim "$PWD/build/libspcuda.so"
           /tmp/worker-venv/bin/python tests/compare_models.py /tmp/photos "$PWD/build/libspcuda_backend.so" --kill-worker "$worker"
       - name: Test installer and rollback on official package files
@@ -107,5 +111,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag="v0.3.1-alpha.${GITHUB_RUN_NUMBER}"
+          tag="v0.3.2-alpha.${GITHUB_RUN_NUMBER}"
           gh release create "$tag" --target "$GITHUB_SHA" --prerelease --title "Synology Photos CUDA $tag" --notes "Includes the native legacy inference plugin and NVIDIA CUDA worker. Official model numerical parity, dynamic shapes, external buffers, patched ELF dynamic relocation, real Inference Engine dispatch ABI, worker reconnection, deployment container, package fingerprints and installation recovery tested without physical GPU hardware. Hardware end-to-end testing pending." dist/synology-photos-cuda-x86_64.tar.gz dist/SHA256SUMS

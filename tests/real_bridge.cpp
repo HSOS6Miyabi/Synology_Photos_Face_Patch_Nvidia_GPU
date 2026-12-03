@@ -70,6 +70,44 @@ int main(int argc, char** argv) {
             require(network.GetMetric("SPCUDA_EXECUTION_DEVICE").as<std::string>() == "CPU_TEST",
                     "real ABI did not route to worker");
         }
+        // GetBlob must keep the source intact when color conversion is configured
+        // on the network, including across repeated inference of the same blob.
+        {
+            auto rgb = core.ReadNetwork(argv[1]);
+            for (auto& item : rgb.getInputsInfo()) {
+                item.second->setPrecision(IE::Precision::FP32);
+                item.second->getPreProcess().setColorFormat(IE::ColorFormat::RGB);
+            }
+            for (auto& item : rgb.getOutputsInfo()) item.second->setPrecision(IE::Precision::FP32);
+            auto cpu_rgb = core.LoadNetwork(rgb, "CPU", {{"ENFORCE_BF16", "NO"}});
+            auto expected_rgb = infer(cpu_rgb);
+            auto network = load(&core, rgb, "CPU", {});
+            parity(network, expected_rgb);
+            auto request = network.CreateInferRequest();
+            for (const auto& item : network.GetInputsInfo()) {
+                auto blob = request.GetBlob(item.first);
+                auto data = blob->buffer().as<float*>();
+                for (size_t i = 0; i < blob->size(); ++i) data[i] = static_cast<float>(i % 19) / 19 - 0.5f;
+            }
+            for (int round=0; round<2; ++round) {
+                request.Infer();
+                for (const auto& item : expected_rgb) {
+                    auto blob = request.GetBlob(item.first);
+                    auto data = blob->cbuffer().as<const float*>();
+                    for (size_t i=0; i<item.second.size(); ++i)
+                        require(std::abs(data[i]-item.second[i]) <= 0.003f+0.015f*std::abs(item.second[i]),
+                                "repeated RGB preprocessing mismatch");
+                }
+            }
+            unsetenv("SPCUDA_STRICT");
+            setenv("SPCUDA_SOCKET", (std::string(argv[4]) + ".missing").c_str(), 1);
+            parity(network, expected_rgb);
+            require(network.GetMetric("SPCUDA_EXECUTION_DEVICE").as<std::string>() == "CPU",
+                    "preprocessed request did not recover through CPU");
+            setenv("SPCUDA_STRICT", "1", 1);
+            setenv("SPCUDA_SOCKET", argv[4], 1);
+        }
+        std::cout << "PASS repeatable color preprocessing and CPU recovery\n";
         const std::string offline = std::string(argv[4]) + ".missing";
         setenv("SPCUDA_SOCKET", offline.c_str(), 1);
         bool failed = false;

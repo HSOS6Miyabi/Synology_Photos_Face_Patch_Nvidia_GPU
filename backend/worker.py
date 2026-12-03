@@ -27,6 +27,7 @@ from ir_onnx import convert
 DEFAULT_SOCKET = Path("/var/lib/synophoto-cuda/run/worker.sock")
 MAX_FRAME = 256 * 1024 * 1024
 MAX_XML = 8 * 1024 * 1024
+MAX_REQUEST_BYTES = 256 * 1024 * 1024
 MAX_TENSORS = 64
 COMPUTE_OPS = {"Conv", "FusedConv", "NhwcConv", "Gemm", "FusedGemm",
                "MatMul", "FusedMatMul", "ConvTranspose"}
@@ -66,6 +67,15 @@ def tensor_bytes(dimensions):
     return size
 
 
+def validate_tensor_budget(shapes):
+    total = 0
+    for shape in shapes:
+        total += tensor_bytes(shape)
+        if total > MAX_REQUEST_BYTES:
+            raise ValueError("aggregate tensor size exceeds request limit")
+    return total
+
+
 def descriptors(conn):
     count, = struct.unpack("<I", recv(conn, exact=4))
     if not 0 < count <= MAX_TENSORS:
@@ -79,6 +89,7 @@ def descriptors(conn):
         dimensions = list(struct.unpack("<" + "Q" * (len(raw) // 8), raw))
         tensor_bytes(dimensions)
         result[name] = dimensions
+        validate_tensor_budget(result.values())
     return result
 
 
@@ -149,10 +160,10 @@ class Backend:
             # A registered provider alone does not demonstrate access to a CUDA device.
             graph = H.make_graph(
                 [H.make_node("MatMul", ["a", "b"], ["c"])], "cuda_health",
-                [H.make_tensor_value_info(name, TensorProto.FLOAT, [2, 2]) for name in ("a", "b")],
-                [H.make_tensor_value_info("c", TensorProto.FLOAT, [2, 2])])
+                [H.make_tensor_value_info(name, TensorProto.FLOAT, [128, 128]) for name in ("a", "b")],
+                [H.make_tensor_value_info("c", TensorProto.FLOAT, [128, 128])])
             model = H.make_model(graph, opset_imports=[H.make_opsetid("", 17)], ir_version=9)
-            identity = np.eye(2, dtype=np.float32)
+            identity = np.eye(128, dtype=np.float32)
             session = self.session(model)
             result = session.run(["c"], {"a": identity, "b": identity})[0]
             if not np.array_equal(result, identity):
@@ -180,8 +191,10 @@ class Backend:
                 if item.type != "tensor(float)":
                     raise ValueError("only FP32 external tensors are supported")
                 tensor_bytes(item.shape)
+            validate_tensor_budget(i.shape for i in session.get_inputs() + session.get_outputs())
             if not self.cpu:
-                feeds = {i.name: np.zeros(i.shape, dtype=np.float32) for i in session.get_inputs()}
+                # Nonzero inputs exercise normalization and avoid degenerate zero vectors.
+                feeds = {i.name: np.full(i.shape, 0.125, dtype=np.float32) for i in session.get_inputs()}
                 try:
                     results = session.run(None, feeds)
                     if any(not np.isfinite(r).all() for r in results):
@@ -255,6 +268,7 @@ class Backend:
                 send(conn, key)
                 send(conn, b"CPU" if self.cpu else b"CUDA")
                 ins, outs = descriptors(conn), descriptors(conn)
+                validate_tensor_budget(list(ins.values()) + list(outs.values()))
                 input_map = bind_tensors(ins, input_alias, {i.name: i for i in session.get_inputs()})
                 output_map = bind_tensors(outs, output_alias, {i.name: i for i in session.get_outputs()})
                 send(conn, b"")

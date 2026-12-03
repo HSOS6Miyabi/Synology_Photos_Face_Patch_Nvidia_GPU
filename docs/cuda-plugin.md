@@ -19,3 +19,5 @@ The release binaries are built with GCC 12 and glibc 2.36. The CI release workfl
 Hardware testing requires a DSM-compatible NVIDIA driver and a GPU. The worker refuses to report CUDA readiness unless compute operators run on the CUDA provider. CPU-only integration tests do not qualify as hardware validation.
 
 The release contains a generated compatibility manifest for the exact official Photos libraries and five original models. The installer validates this manifest before and after stopping the package and tests dynamic loading of both release libraries before modification. The transaction preserves whether Photos was running. CI exercises dynamic relocation through a patched test DSO linked against the original Inference Engine.
+
+The release workflow also runs the patched fixture using the official DSM 7.2-72806 Apollolake x86-64 toolchain's dynamic loader and shared C/C++ runtime libraries, downloaded with a pinned checksum. This tests runtime ABI compatibility on Linux; the NAS kernel and service lifecycle still require DSM testing.

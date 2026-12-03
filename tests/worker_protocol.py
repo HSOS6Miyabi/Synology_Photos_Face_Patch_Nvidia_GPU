@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
-from worker import check_cuda_device, recv, send, tensor_bytes, validate_profile
+from worker import check_cuda_device, recv, send, tensor_bytes, validate_tensor_budget, validate_profile
 from unittest.mock import patch
 
 
@@ -112,6 +112,30 @@ def main():
         status(conn, False)
     infer(1)
     assert tensor_bytes([2, 2]) == 16
+    assert validate_tensor_budget([[2, 2], [2, 2]]) == 32
+    try:
+        validate_tensor_budget([[64 * 1024 * 1024], [1]])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("aggregate tensor budget exceeded")
+    # Reject a descriptor table with individually valid but cumulatively
+    # oversized tensors before reading any tensor payload.
+    with socket_client() as conn:
+        xml, weights, key = graph(1)
+        send(conn, b"SPCUDA2")
+        send(conn, key)
+        if recv(conn, exact=1) == b"M":
+            send(conn, xml)
+            send(conn, weights)
+        status(conn)
+        recv(conn, exact=32)
+        recv(conn, limit=8)
+        send(conn, struct.pack("<I", 2))
+        for name, size in ((b"input", 64*1024*1024), (b"extra", 1)):
+            send(conn, name)
+            send(conn, struct.pack("<Q", size))
+        status(conn, False)
     try:
         tensor_bytes([2**63])
     except ValueError:

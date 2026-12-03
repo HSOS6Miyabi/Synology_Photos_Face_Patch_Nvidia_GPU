@@ -213,6 +213,7 @@ class Request final : public IE::IInferRequestInternal {
     std::shared_ptr<Executable> executable_;
 public:
     Request(const IE::InputsDataMap& in, const IE::OutputsDataMap& out, std::shared_ptr<Executable> exe);
+    IE::Blob::Ptr GetBlob(const std::string& name) override;
     void SetBlob(const std::string& name, const IE::Blob::Ptr& blob) override;
     void SetBlob(const std::string& name, const IE::Blob::Ptr& blob, const IE::PreProcessInfo& info) override;
     void InferImpl() override;
@@ -269,6 +270,8 @@ class Executable final : public IE::ExecutableNetworkThreadSafeDefault {
                 const auto& desc = input_info_.at(item.first)->getTensorDesc();
                 item.second->setPrecision(desc.getPrecision());
                 item.second->setLayout(desc.getLayout());
+                // Request::InferImpl has already performed the input preprocessing.
+                item.second->getPreProcess() = IE::PreProcessInfo{};
             }
             for (auto& item : model.getOutputsInfo()) {
                 const auto& desc = output_info_.at(item.first)->getTensorDesc();
@@ -377,7 +380,21 @@ Request::Request(const IE::InputsDataMap& in, const IE::OutputsDataMap& out, std
     for (auto& item : out) _outputs[item.first] = allocate(item.second->getTensorDesc());
 }
 
-void Request::SetBlob(const std::string& name, const IE::Blob::Ptr& blob) {
+IE::Blob::Ptr Request::GetBlob(const std::string& name) {
+    auto input = _networkInputs.find(name);
+    if (input != _networkInputs.end() && _preProcData.count(name) == 0) {
+        auto user = _inputs.at(name);
+        if (preProcessingRequired(input->second, user, _deviceInputs.at(name))) {
+            // Keep the user-visible source separate from the device destination.
+            SetBlob(name, user);
+        }
+    }
+    return IE::IInferRequestInternal::GetBlob(name);
+}
+
+void Request::SetBlob(const std::string& name, const IE::Blob::Ptr& source) {
+    // Copy the shared pointer: it may refer to an element of _inputs that we replace.
+    auto blob = source;
     auto input = _networkInputs.find(name);
     if (input == _networkInputs.end() || !blob) {
         IE::IInferRequestInternal::SetBlob(name, blob);
@@ -395,12 +412,18 @@ void Request::SetBlob(const std::string& name, const IE::Blob::Ptr& blob) {
     // Do not use a previously supplied user buffer as preprocessing output.
     auto destination = allocate(info->getTensorDesc());
     auto previous = _deviceInputs[name];
+    auto previous_preproc = _preProcData.find(name);
+    auto saved = previous_preproc == _preProcData.end() ? nullptr : previous_preproc->second;
+    // Create a fresh preprocessor so an unsuccessful SetBlob cannot mutate the old ROI.
+    _preProcData.erase(name);
     _deviceInputs[name] = destination;
     try {
         IE::IInferRequestInternal::SetBlob(name, blob);
         _inputs[name] = destination;
     } catch (...) {
         _deviceInputs[name] = previous;
+        _preProcData.erase(name);
+        if (saved) _preProcData.emplace(name, saved);
         throw;
     }
 }
@@ -424,6 +447,11 @@ void Request::SetBlob(const std::string& name, const IE::Blob::Ptr& blob,
 }
 
 void Request::InferImpl() {
+    // GetBlob/SetBlob may not have been called on a default input before Infer.
+    for (const auto& item : _networkInputs)
+        if (_preProcData.count(item.first) == 0 &&
+            preProcessingRequired(item.second, _inputs.at(item.first), _deviceInputs.at(item.first)))
+            SetBlob(item.first, _inputs.at(item.first));
     if (!_preProcData.empty()) {
         // Preserve the destination buffers selected by the legacy SetBlob
         // implementation when it registers an ROI or layout conversion.
