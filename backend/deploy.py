@@ -16,12 +16,14 @@ import tempfile
 import time
 import uuid
 
+from image_bundle import IMAGE, IMAGE_ID, MANIFEST, ensure_image, image_info, verify_image
+
 BASE = Path(__file__).resolve().parent
 STATE = Path("/var/lib/synophoto-cuda")
 NAME = "synophoto-cuda"
 PREVIOUS = NAME + ".previous"
-IMAGE = NAME + ":2"
 ALLOWED_IMAGES = {NAME + ":1", IMAGE}
+WORKER_LABEL = "org.spcuda.worker"
 TRANSACTION_LABEL = "org.spcuda.deployment"
 JOURNAL = "deployment.json"
 
@@ -221,17 +223,27 @@ def recover(docker, state, provider="CUDA"):
     delete_journal(state)
 
 
-def deploy(docker, state, gid, device, cache, memory, ready_timeout=120, provider="CUDA"):
+def is_worker(info):
+    config = info["Config"]
+    image = config.get("Image", "")
+    if image in ALLOWED_IMAGES:
+        return True
+    return bool(IMAGE_ID.fullmatch(image) and info.get("Image") == image and
+                (config.get("Labels") or {}).get(WORKER_LABEL) == "1")
+
+
+def deploy(docker, state, gid, device, cache, memory, image, ready_timeout=120, provider="CUDA"):
     directory = state / "run"
     recover(docker, state, provider)
     old, previous = docker.inspect(NAME), docker.inspect(PREVIOUS)
     if previous is not None:
         raise RuntimeError("untracked previous worker; inspect " + PREVIOUS + " before retrying")
-    if old is not None and old["Config"]["Image"] not in ALLOWED_IMAGES:
+    if old is not None and not is_worker(old):
         raise RuntimeError("container name is already in use by another image")
-    docker.call("build", "-t", IMAGE, BASE, timeout=1800)
-    docker.call("run", "--rm", "--gpus", "all", "--network", "none",
-                "--security-opt", "no-new-privileges", "--cap-drop", "ALL", IMAGE,
+    if not IMAGE_ID.fullmatch(image):
+        raise ValueError("deployment requires a verified local image ID")
+    docker.call("run", "--rm", "--pull", "never", "--gpus", "all", "--network", "none",
+                "--security-opt", "no-new-privileges", "--cap-drop", "ALL", image,
                 "--device", device, "--cache-size", cache,
                 "--gpu-memory-mib", memory, "--check-only")
     info = directory.stat()
@@ -249,11 +261,12 @@ def deploy(docker, state, gid, device, cache, memory, ready_timeout=120, provide
         sync_directory(directory)
         candidate = docker.call(
             "create", "--restart", "unless-stopped", "--name", NAME,
-            "--label", TRANSACTION_LABEL + "=" + token, "--gpus", "all",
+            "--label", TRANSACTION_LABEL + "=" + token, "--label", WORKER_LABEL + "=1",
+            "--pull", "never", "--gpus", "all",
             "--network", "none", "--security-opt", "no-new-privileges",
             "--cap-drop", "ALL", "--cap-add", "CHOWN", "--pids-limit", 256,
             "--log-opt", "max-size=10m", "--log-opt", "max-file=3",
-            "-v", str(directory) + ":" + str(directory), IMAGE,
+            "-v", str(directory) + ":" + str(directory), image,
             "--socket", directory / "worker.sock", "--gid", gid, "--device", device,
             "--cache-size", cache, "--gpu-memory-mib", memory, "--instance-id", token,
             capture=True)
@@ -275,8 +288,8 @@ def deploy(docker, state, gid, device, cache, memory, ready_timeout=120, provide
         raise
     recover(docker, state, provider)
     current = docker.inspect(NAME)
-    if not current or current["Id"] != candidate:
-        raise RuntimeError("replacement became unavailable and the previous worker was restored")
+    if not current or current["Id"] != candidate or not docker.ready(candidate, directory / "worker.sock", token, provider):
+        raise RuntimeError("replacement worker is unavailable")
     print("CUDA worker ready", flush=True)
 
 
@@ -287,6 +300,9 @@ def main():
     ap.add_argument("cache", type=int, nargs="?", default=6)
     ap.add_argument("memory", type=int, nargs="?", default=512)
     ap.add_argument("--recover", action="store_true", help="resume or roll back interrupted deployment")
+    ap.add_argument("--image-dir", type=Path, default=BASE.parent,
+                    help="directory containing the Release image parts")
+    ap.add_argument("--build", action="store_true", help="build the image from source (requires network)")
     args = ap.parse_args()
     if os.geteuid() != 0:
         ap.error("run as root")
@@ -300,7 +316,14 @@ def main():
         if args.recover:
             recover(Docker(), STATE)
         else:
-            deploy(Docker(), STATE, gid, args.device, args.cache, args.memory)
+            docker = Docker()
+            recover(docker, STATE)
+            if args.build:
+                docker.call("build", "-t", IMAGE, BASE, timeout=1800)
+                identity = verify_image(image_info(IMAGE))
+            else:
+                identity = ensure_image(BASE.parent / MANIFEST, args.image_dir.resolve())
+            deploy(docker, STATE, gid, args.device, args.cache, args.memory, identity)
     finally:
         os.close(lock)
 

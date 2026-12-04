@@ -12,7 +12,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - name: Test dispatch adapter
@@ -74,7 +74,18 @@ jobs:
         run: sudo python3 tests/install_integration.py /tmp/photos "$PWD/build/libspcuda.so" "$PWD/build/libspcuda_backend.so"
       - name: Build and exercise the deployment container
         run: |
-          docker build -t spcuda-release-test backend
+          docker build -t synophoto-cuda:2 backend
+          mkdir -p dist
+          docker save synophoto-cuda:2 | gzip -1 | split -b 1024m -d -a 3 - dist/synophoto-cuda-image.tar.gz.part-
+          python3 backend/image_bundle.py create dist --output dist/image-manifest.json
+          image_id=$(docker image inspect -f '{{.Id}}' synophoto-cuda:2)
+          docker image rm synophoto-cuda:2
+          if docker image inspect "$image_id" >/dev/null 2>&1; then
+            echo "Image must be absent before testing offline import" >&2; exit 1
+          fi
+          python3 backend/image_bundle.py load dist/image-manifest.json dist
+          test "$(docker image inspect -f '{{.Id}}' synophoto-cuda:2)" = "$image_id"
+          docker tag "$image_id" spcuda-release-test
           # All CUDA user-space dependencies must resolve inside the image.
           docker run --rm --network none --entrypoint sh spcuda-release-test -ec 'f=$(find /usr/local/lib -name libonnxruntime_providers_cuda.so -print -quit); test -n "$f"; ldd "$f" > /tmp/cuda-deps; cat /tmp/cuda-deps; if grep "not found" /tmp/cuda-deps | grep -v "libcuda.so.1"; then exit 1; fi'
           sudo install -d -m 0755 -o root -g "$(id -g)" /tmp/spcuda-container
@@ -98,19 +109,27 @@ jobs:
           mkdir -p dist/stage/docs dist/stage/backend
           cp build/libspcuda.so build/libspcuda_backend.so install.py patch.py probe.py compatibility.py compatibility.json README.md STATUS.md LICENSE dist/stage/
           cp docs/cuda-plugin.md dist/stage/docs/
-          cp backend/{Dockerfile,requirements.txt,worker.py,ir_onnx.py,start-worker.sh,deploy.py} dist/stage/backend/
+          cp backend/{Dockerfile,requirements.txt,worker.py,ir_onnx.py,start-worker.sh,deploy.py,image_bundle.py} dist/stage/backend/
+          cp dist/image-manifest.json dist/stage/
           tar -C dist/stage -czf dist/synology-photos-cuda-x86_64.tar.gz .
-          (cd dist && sha256sum synology-photos-cuda-x86_64.tar.gz > SHA256SUMS)
+          (cd dist && sha256sum synology-photos-cuda-x86_64.tar.gz image-manifest.json synophoto-cuda-image.tar.gz.part-* > SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
           name: synology-photos-cuda-x86_64
           path: |
             dist/synology-photos-cuda-x86_64.tar.gz
             dist/SHA256SUMS
+            dist/image-manifest.json
       - name: Publish experimental release
         if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag="v0.3.2-alpha.${GITHUB_RUN_NUMBER}"
-          gh release create "$tag" --target "$GITHUB_SHA" --prerelease --title "Synology Photos CUDA $tag" --notes "Includes the native legacy inference plugin and NVIDIA CUDA worker. Official model numerical parity, dynamic shapes, external buffers, patched ELF dynamic relocation, real Inference Engine dispatch ABI, worker reconnection, deployment container, package fingerprints and installation recovery tested without physical GPU hardware. Hardware end-to-end testing pending." dist/synology-photos-cuda-x86_64.tar.gz dist/SHA256SUMS
+          tag="v0.4.0-alpha.${GITHUB_RUN_NUMBER}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            test "$(gh release view "$tag" --json isDraft -q .isDraft)" = true
+          else
+            gh release create "$tag" --target "$GITHUB_SHA" --draft --prerelease --title "Synology Photos CUDA $tag" --notes "Precompiled x86-64 native plugin and a checksummed, prebuilt CUDA worker image for offline installation. Download the patch archive and all image parts. Official models, DSM runtime ABI, image export/import, container replacement and recovery are tested in CI without physical GPU hardware. Physical NVIDIA GPU and DSM end-to-end testing remain pending."
+          fi
+          gh release upload "$tag" --clobber dist/synology-photos-cuda-x86_64.tar.gz dist/SHA256SUMS dist/image-manifest.json dist/synophoto-cuda-image.tar.gz.part-*
+          gh release edit "$tag" --draft=false

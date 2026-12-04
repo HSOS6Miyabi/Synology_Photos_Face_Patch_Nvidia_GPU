@@ -8,7 +8,9 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
-from deploy import deploy, recover, write_journal, read_journal, NAME, PREVIOUS, IMAGE, TRANSACTION_LABEL
+from deploy import deploy, recover, write_journal, read_journal, NAME, PREVIOUS, IMAGE, TRANSACTION_LABEL, WORKER_LABEL
+
+IDENTITY = "sha256:" + "a" * 64
 
 
 class FakeDocker:
@@ -42,8 +44,9 @@ class FakeDocker:
             self.containers[self.name(args[1])]["State"]["Running"] = False
         elif command == "create":
             label = args[args.index("--label") + 1].split("=", 1)[1]
-            self.containers[NAME] = {"Config": {"Image": IMAGE, "Labels": {TRANSACTION_LABEL: label}},
-                                     "State": {"Running": False}, "Id": "new"}
+            self.containers[NAME] = {"Config": {"Image": IDENTITY, "Labels": {
+                TRANSACTION_LABEL: label, WORKER_LABEL: "1"}},
+                "Image": IDENTITY, "State": {"Running": False}, "Id": "new"}
             if self.fail == "create_after":
                 raise RuntimeError("lost create response")
             return "new"
@@ -62,7 +65,7 @@ class DeploymentTest(unittest.TestCase):
 
     def deploy(self, docker, timeout=1):
         with patch("deploy.time.sleep"):
-            deploy(docker, self.state, os.getgid(), 0, 6, 512, ready_timeout=timeout)
+            deploy(docker, self.state, os.getgid(), 0, 6, 512, IDENTITY, ready_timeout=timeout)
 
     def assert_restored(self, d, running=True):
         self.assertEqual(d.containers[NAME]["Id"], "old")
@@ -77,6 +80,11 @@ class DeploymentTest(unittest.TestCase):
         self.assertNotIn(PREVIOUS, d.containers)
         self.assertLess(d.calls.index(("start", "new")), d.calls.index(("rm", "old")))
         self.assertIsNone(read_journal(self.state))
+        self.assertFalse(any(c[0] == "build" for c in d.calls))
+        for c in d.calls:
+            if c[0] in ("run", "create"):
+                self.assertEqual(c[c.index("--pull") + 1], "never")
+                self.assertIn(IDENTITY, c)
 
     def test_preflight_failure_keeps_old(self):
         d = FakeDocker(fail="run")

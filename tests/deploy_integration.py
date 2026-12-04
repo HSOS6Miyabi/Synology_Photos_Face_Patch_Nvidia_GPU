@@ -8,6 +8,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 from deploy import Docker, deploy, read_journal, NAME, PREVIOUS, IMAGE, TRANSACTION_LABEL
+from image_bundle import image_info, verify_image
 
 
 class TestDocker(Docker):
@@ -16,9 +17,9 @@ class TestDocker(Docker):
 
     def call(self, *args, **kwargs):
         if args[0] == "build":
-            # Use the actual image already built and validated by this CI job.
-            return super().call("tag", "spcuda-release-test", IMAGE)
+            raise AssertionError("offline deployment attempted to build an image")
         if args[0] in ("run", "create"):
+            assert args[args.index("--pull") + 1] == "never"
             args = list(args)
             offset = args.index("--gpus")
             del args[offset:offset+2]
@@ -32,20 +33,21 @@ class TestDocker(Docker):
 
 def main():
     docker = TestDocker()
+    identity = verify_image(image_info("spcuda-release-test"))
     if docker.inspect(NAME) or docker.inspect(PREVIOUS):
         raise RuntimeError("deployment test requires unused container names")
     with tempfile.TemporaryDirectory(prefix="spcuda-deploy-") as temp:
         state = Path(temp)
         (state / "run").mkdir(mode=0o750)
         try:
-            deploy(docker, state, os.getgid(), 0, 6, 512, provider="CPU")
+            deploy(docker, state, os.getgid(), 0, 6, 512, identity, provider="CPU")
             original = docker.inspect(NAME)
             assert original["State"]["Running"]
             token = original["Config"]["Labels"][TRANSACTION_LABEL]
             assert docker.ready(original["Id"], state / "run/worker.sock", token, "CPU")
             assert not docker.ready(original["Id"], state / "run/worker.sock", "incorrect", "CPU")
             try:
-                deploy(TestDocker(fail_after_create=True), state, os.getgid(), 0, 6, 512, provider="CPU")
+                deploy(TestDocker(fail_after_create=True), state, os.getgid(), 0, 6, 512, identity, provider="CPU")
             except RuntimeError as exc:
                 assert "simulated lost Docker create response" in str(exc)
             else:
@@ -61,7 +63,7 @@ def main():
                 time.sleep(1)
             else:
                 raise AssertionError("previous worker did not become ready")
-            deploy(docker, state, os.getgid(), 0, 6, 512, provider="CPU")
+            deploy(docker, state, os.getgid(), 0, 6, 512, identity, provider="CPU")
             replacement = docker.inspect(NAME)
             assert replacement["Id"] != original["Id"]
             assert docker.ready(replacement["Id"], state / "run/worker.sock",
