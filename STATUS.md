@@ -9,7 +9,7 @@ Target: Synology Photos 1.9.1-10928 on DSM 7.2+ x86-64.
 | Legacy Inference Engine plugin | Implemented | Official runtime integration in CI |
 | IR v10 to ONNX conversion | Implemented | Five original neural networks, numerical comparison in CI |
 | Synchronous, asynchronous and resized/batched inference | Implemented | Official runtime integration in CI, CPU test mode |
-| CUDA execution provider and GPU assignment checks | Implemented | Physical NVIDIA GPU test pending |
+| CUDA execution provider and GPU assignment checks | Implemented | Physical NVIDIA GPU test pending; manual workflow tests selected published release |
 | Worker protocol, bounded sessions and tensor validation | Implemented | Automated protocol/cache/concurrency and aggregate tensor-size tests in release workflow |
 | Runtime CPU recovery and reconnection | Implemented | Disconnect and offline-start recovery integration tests in release workflow |
 | Install, uninstall and rollback | Implemented | Official package file transaction, interrupted installation recovery, service state simulation and corruption checks in release workflow; DSM service integration pending |

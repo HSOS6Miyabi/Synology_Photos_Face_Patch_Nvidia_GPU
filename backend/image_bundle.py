@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -18,7 +19,8 @@ CHUNK_LIMIT = 1024**3
 
 def image_info(image):
     result = subprocess.run(["docker", "image", "inspect", image],
-                            capture_output=True, text=True, timeout=30)
+                            capture_output=True, text=True, timeout=30,
+                            env=dict(os.environ, LC_ALL="C"))
     if result.returncode:
         if "No such image" in result.stderr or "No such object" in result.stderr:
             return None

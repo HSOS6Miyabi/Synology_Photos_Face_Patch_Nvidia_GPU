@@ -109,10 +109,17 @@ jobs:
           mkdir -p dist/stage/docs dist/stage/backend
           cp build/libspcuda.so build/libspcuda_backend.so install.py patch.py probe.py compatibility.py compatibility.json README.md STATUS.md LICENSE dist/stage/
           cp docs/cuda-plugin.md dist/stage/docs/
+          cp THIRD_PARTY.md dist/stage/
           cp backend/{Dockerfile,requirements.txt,worker.py,ir_onnx.py,start-worker.sh,deploy.py,image_bundle.py} dist/stage/backend/
           cp dist/image-manifest.json dist/stage/
           tar -C dist/stage -czf dist/synology-photos-cuda-x86_64.tar.gz .
           (cd dist && sha256sum synology-photos-cuda-x86_64.tar.gz image-manifest.json synophoto-cuda-image.tar.gz.part-* > SHA256SUMS)
+          mkdir /tmp/release-extracted
+          tar xf dist/synology-photos-cuda-x86_64.tar.gz -C /tmp/release-extracted
+          cmp dist/image-manifest.json /tmp/release-extracted/image-manifest.json
+          python3 /tmp/release-extracted/backend/image_bundle.py load /tmp/release-extracted/image-manifest.json dist
+          python3 /tmp/release-extracted/backend/deploy.py --help
+          python3 /tmp/release-extracted/install.py --help
       - uses: actions/upload-artifact@v4
         with:
           name: synology-photos-cuda-x86_64

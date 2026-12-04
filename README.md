@@ -5,13 +5,22 @@ A native compatibility plugin and local CUDA inference service for Synology Phot
 ## Requirements
 
 - DSM 7.2 or newer, x86-64 and Synology Photos 1.9.1-10928. The release includes a compatibility manifest containing hashes of the original tested libraries and models. Install and check reject modified or unverified package files.
-- A working NVIDIA driver for the DSM kernel and NVIDIA Container Toolkit (Docker GPU access).
+- A working NVIDIA driver for the DSM kernel and NVIDIA Container Toolkit (Docker GPU access), and a Docker version supporting the --gpus and --pull options. The driver and container toolkit must already be installed for offline deployment.
 - A CUDA 12-compatible GPU and driver, sufficient VRAM, Python 3.8+ and root access.
 - A backup of the Photos configuration and database.
 
 ## Installation
 
-Download the compiled patch archive, image-manifest.json, SHA256SUMS and every synophoto-cuda-image.tar.gz.part-* asset from the same Release. Verify the files using SHA256SUMS, then extract the patch archive in a root-controlled directory. Place the image parts in that directory (or specify --image-dir). Uninstall any earlier patch using its original installer before installing this version. Identify the actual Photos worker account (commonly SynologyPhotos; inspect the service processes). Confirm Docker can use the GPU.
+Download the compiled patch archive, image-manifest.json, SHA256SUMS and every synophoto-cuda-image.tar.gz.part-* asset from the same Release. Verify the files using SHA256SUMS, then extract the patch archive in a root-controlled directory. Place the image parts in that directory (or specify --image-dir). Example, after downloading all release assets to one directory:
+
+```sh
+sha256sum -c SHA256SUMS
+mkdir -p /opt/synophoto-cuda
+tar -xzf synology-photos-cuda-x86_64.tar.gz -C /opt/synophoto-cuda
+cd /opt/synophoto-cuda
+```
+
+For this example, pass --image-dir with the absolute path to the original download directory on the first worker command, or copy the parts into /opt/synophoto-cuda. Ensure Docker's storage volume has sufficient free space for the extracted image. Uninstall any earlier patch using its original installer before installing this version. Identify the actual Photos worker account (commonly SynologyPhotos; inspect the service processes). Confirm Docker can use the GPU.
 
 ```sh
 sudo sh backend/start-worker.sh SynologyPhotos 0
@@ -35,6 +44,8 @@ Uninstall before upgrading Photos. The installer verifies checksums and refuses 
 
 ## Development
 
-See [technical design and validation](docs/cuda-plugin.md). CI builds the native adapter and backend, tests symbol rewriting and compares the actual Photos models against the original Inference Engine. CPU-mode integration tests exercise the same ONNX graph translation, plugin, tensor transport and request processing as the CUDA worker. The manually triggered NVIDIA hardware validation workflow requires a self-hosted Linux x86-64 runner labeled `nvidia` with Docker GPU access. DSM service integration and physical GPU validation are tracked separately.
+See [technical design and validation](docs/cuda-plugin.md). CI builds the native adapter and backend, tests symbol rewriting and compares the actual Photos models against the original Inference Engine. CPU-mode integration tests exercise the same ONNX graph translation, plugin, tensor transport and request processing as the CUDA worker. The manually triggered NVIDIA hardware validation workflow requires a self-hosted Linux x86-64 runner labeled `nvidia` with Docker GPU access and tests the selected published release directly. DSM service integration and physical GPU validation are tracked separately.
 
 Based on [jinlife/Synology_Photos_Face_Patch](https://github.com/jinlife/Synology_Photos_Face_Patch). GPL-3.0-only.
+
+See [third-party software notices](THIRD_PARTY.md) for the terms applicable to the bundled CUDA image.
