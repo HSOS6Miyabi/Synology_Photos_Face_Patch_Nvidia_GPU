@@ -18,8 +18,9 @@
 
 ```sh
 sha256sum -c SHA256SUMS
-sudo mkdir -p /opt/synophoto-cuda
-sudo tar -xzf synology-photos-cuda-x86_64.tar.gz -C /opt/synophoto-cuda
+sudo install -d -m 0755 -o root -g root /opt/synophoto-cuda
+sudo tar --no-same-owner -xzf synology-photos-cuda-x86_64.tar.gz -C /opt/synophoto-cuda
+sudo chmod -R go-w /opt/synophoto-cuda
 cd /opt/synophoto-cuda
 PYTHON=$(command -v python3 || command -v python)
 "$PYTHON" --version

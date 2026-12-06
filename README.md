@@ -17,8 +17,9 @@ Download the compiled patch archive, image-manifest.json and SHA256SUMS from the
 
 ```sh
 sha256sum -c SHA256SUMS
-mkdir -p /opt/synophoto-cuda
-tar -xzf synology-photos-cuda-x86_64.tar.gz -C /opt/synophoto-cuda
+sudo install -d -m 0755 -o root -g root /opt/synophoto-cuda
+sudo tar --no-same-owner -xzf synology-photos-cuda-x86_64.tar.gz -C /opt/synophoto-cuda
+sudo chmod -R go-w /opt/synophoto-cuda
 cd /opt/synophoto-cuda
 ```
 
