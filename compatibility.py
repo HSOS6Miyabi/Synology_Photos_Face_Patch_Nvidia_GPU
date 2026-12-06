@@ -62,6 +62,9 @@ def fingerprint(root):
         path = lib / location
         if plugin.get("name") == "CPU" or path.is_file() or path.is_symlink():
             candidates.append(path if root in path.parents else package_file(path))
+    config = model_dir / "model_conf.json"
+    if config.is_file() or config.is_symlink():
+        candidates.append(config)
     for model in models(model_dir):
         candidates.extend((model, model.with_suffix(".bin")))
     result = {}

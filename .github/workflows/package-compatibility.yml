@@ -47,10 +47,17 @@ jobs:
       - name: Build one native plugin for all packages
         run: |
           src="$RUNNER_TEMP/compat"
-          git clone -q --depth 1 --branch 2021.4 https://github.com/openvinotoolkit/openvino.git "$src/sdk"
+          GIT_LFS_SKIP_SMUDGE=1 git clone -q --depth 1 --branch 2021.4 https://github.com/openvinotoolkit/openvino.git "$src/sdk"
           python -m pip install 'numpy==1.26.4' 'onnx==1.16.2' 'onnxruntime==1.20.1'
           make -j2 && make test
-          bash scripts/build_backend.sh "$src/sdk" "$src/1.9.1-10928/usr/lib"
+          docker run --rm -v "$PWD:/src" -v "$src/sdk:/sdk:ro" -v "$src/1.9.1-10928:/photos:ro" -w /src debian:12 bash -ec '
+            apt-get update -qq
+            apt-get install -y -qq --no-install-recommends g++ make
+            make clean && make -j2
+            bash scripts/build_backend.sh /sdk /photos/usr/lib
+            rm build/libinference_engine.so
+            chown -R --reference=. build
+          '
           python compatibility.py "$src/1.9.1-10928" "$src/reference.json"
       - name: Test the installed interfaces and models from each version
         run: |

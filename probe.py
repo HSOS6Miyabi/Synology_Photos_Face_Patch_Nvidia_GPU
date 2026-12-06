@@ -3,9 +3,11 @@
 """Run inference on the original Inference Engine C API and CUDA plugin."""
 import argparse
 import ctypes as C
+import json
 import math
 import os
 import random
+import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from contextlib import ExitStack
@@ -137,6 +139,29 @@ class API:
             return results
 
 
+def configured_models(path):
+    """Read network paths from Photos' Inference Engine configuration sections."""
+    # Older Photos packages use JSON with C++ comments. Preserve quoted strings.
+    tokens = r'"(?:[^"\\]|\\.)*"|//[^\n]*|/\*.*?\*/'
+    data = re.sub(tokens, lambda m: " " if m[0].startswith("/") else m[0],
+                  path.read_text(encoding="utf-8-sig"), flags=re.DOTALL)
+    document = json.loads(data)
+
+    def visit(value, inference=False):
+        if isinstance(value, list):
+            for item in value:
+                yield from visit(item, inference)
+        elif isinstance(value, dict):
+            for key, item in value.items():
+                if inference and key == "model" and isinstance(item, str):
+                    model = Path(item)
+                    yield model if model.suffix.lower() == ".xml" else Path(item + ".xml")
+                else:
+                    yield from visit(item, inference or key in ("ie", "openvino"))
+
+    return set(visit(document))
+
+
 def models(root):
     """Discover the CPU-path OpenVINO networks that the adapter redirects."""
     root = root.resolve(strict=True)
@@ -192,6 +217,14 @@ def models(root):
             checked_file(weights)
             selected.append(path)
             identities.update((stem, graph.get("name", "").lower()))
+
+    config = root / "model_conf.json"
+    if config.is_file() or config.is_symlink():
+        checked_file(config)
+        found = {p.resolve() for p in selected}
+        for name in sorted(configured_models(config)):
+            if (root / name).resolve() not in found:
+                raise ValueError("missing configured OpenVINO CPU model: " + str(name))
 
     if not selected:
         raise ValueError("no OpenVINO CPU models found in " + str(root))

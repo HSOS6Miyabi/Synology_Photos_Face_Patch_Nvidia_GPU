@@ -117,6 +117,20 @@ class PackageCompatibility(unittest.TestCase):
         old = write_ir(self.root / "models/shared/mobile_face_net.xml")
         self.assertIn(old, models(self.root / "models"))
 
+    def test_configured_paths_include_new_model_names(self):
+        directory = self.root / "models"
+        network = write_ir(directory / "future/face.v2.xml")
+        config = directory / "model_conf.json"
+        config.write_text('{"notes":"//inside a string", /* old Photos JSON */'
+                          '"face":{"ie":{"configs":[{"model":"future/face.v2"}]},'
+                          '"dnn":{"model":"other/backend"}}}')
+        self.assertIn(network, models(directory))
+        self.assertIn("models/model_conf.json", fingerprint(self.root)["files"])
+        network.rename(directory / "obsolete.xml")
+        network.with_suffix(".bin").rename(directory / "obsolete.bin")
+        with self.assertRaisesRegex(ValueError, "missing configured OpenVINO CPU model"):
+            models(directory)
+
     def test_no_model_library_rejected(self):
         (self.lib / "libsynophoto-plugin-model.so.2.4").rename(self.lib / "libsynophoto-plugin-model.so.bak")
         with self.assertRaisesRegex(ValueError, "missing Photos model library"):
