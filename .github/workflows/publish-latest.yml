@@ -1,0 +1,72 @@
+name: Publish latest Docker image
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish-latest.yml']
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Published GitHub release tag (empty selects newest published release)
+        type: string
+        required: false
+        default: ''
+  workflow_call:
+    inputs:
+      release_tag:
+        type: string
+        required: true
+    secrets:
+      DOCKER_USERNAME:
+        required: true
+      DOCKER_PASSWORD:
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: docker-latest
+  cancel-in-progress: false
+jobs:
+  promote:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Verify published release manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          tag="$RELEASE_TAG"
+          if [ -z "$tag" ]; then
+            tag=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[] | select(.draft == false and .published_at != null) | .tag_name' | sed -n '1p')
+          fi
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$ ]]
+          test "$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft -q .isDraft)" = false
+          mkdir -p "$RUNNER_TEMP/published"
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/published" --pattern 'SHA256SUMS' --pattern 'image-manifest.json' --pattern 'synology-photos-cuda-x86_64.tar.gz'
+          cd "$RUNNER_TEMP/published"
+          sha256sum -c SHA256SUMS
+          ref=$(jq -er '.reference' image-manifest.json)
+          id=$(jq -er '.image_id' image-manifest.json)
+          [[ "$ref" =~ ^docker\.io/kenvix/synophoto-cuda@sha256:[a-f0-9]{64}$ ]]
+          [[ "$id" =~ ^sha256:[a-f0-9]{64}$ ]]
+          jq -e '.schema == 2 and .platform == "linux/amd64"' image-manifest.json
+          echo "RELEASE_IMAGE=$ref" >> "$GITHUB_ENV"
+          echo "RELEASE_ID=$id" >> "$GITHUB_ENV"
+      - name: Publish the verified manifest as latest
+        env:
+          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+          DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+        run: |
+          set -euo pipefail
+          config=$(mktemp -d)
+          anonymous=$(mktemp -d)
+          trap 'rm -rf -- "$config" "$anonymous"' EXIT
+          printf '%s' "$DOCKER_PASSWORD" | docker --config "$config" login --username "$DOCKER_USERNAME" --password-stdin
+          docker --config "$config" buildx imagetools create --prefer-index=false --tag docker.io/kenvix/synophoto-cuda:latest "$RELEASE_IMAGE"
+          docker --config "$anonymous" buildx imagetools inspect docker.io/kenvix/synophoto-cuda:latest | tee "$RUNNER_TEMP/latest-inspect.txt"
+          digest=$(awk '$1 == "Digest:" {print $2; exit}' "$RUNNER_TEMP/latest-inspect.txt")
+          test "$digest" = "${RELEASE_IMAGE##*@}"
+          docker --config "$anonymous" pull --platform linux/amd64 docker.io/kenvix/synophoto-cuda:latest
+          test "$(docker image inspect -f '{{.Id}}' docker.io/kenvix/synophoto-cuda:latest)" = "$RELEASE_ID"
+          echo "Verified public latest tag: $digest"
