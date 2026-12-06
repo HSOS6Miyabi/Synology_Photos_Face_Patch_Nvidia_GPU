@@ -5,6 +5,7 @@ Target: x86-64 Synology Photos packages using the legacy OpenVINO Inference Engi
 | Component | Implementation | Verification |
 |---|---|---|
 | ELF adapter and device selection | Implemented | Unit tests, official DSM toolchain runtime, real Inference Engine bridge ABI test and official SPK |
+| DSM host Python 3.8.15 | Implemented | Host-side unit tests, CLI checks and four-package compatibility and restoration tests run under CPython 3.8.15 |
 | Package compatibility validation | Implemented | Installed library and model discovery, native dispatch verification, model output comparison and detection of files changed during installation |
 | Legacy Inference Engine plugin | Implemented | Official runtime integration in CI |
 | IR v10 to ONNX conversion | Implemented | CPU-path models from the official Photos packages, numerical comparison in CI |

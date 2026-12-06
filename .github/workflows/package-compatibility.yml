@@ -16,6 +16,21 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - name: Build DSM's minimum Python version (3.8.15)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libffi-dev libssl-dev zlib1g-dev
+          cd "$RUNNER_TEMP"
+          curl -fLsS --retry 3 https://www.python.org/ftp/python/3.8.15/Python-3.8.15.tar.xz -o Python-3.8.15.tar.xz
+          echo '5114fc7918a2a5e20eb5aac696b30c36f412c6ef24b13f5c9eb9e056982d9550  Python-3.8.15.tar.xz' | sha256sum -c -
+          tar xf Python-3.8.15.tar.xz
+          cd Python-3.8.15
+          ./configure --prefix="$RUNNER_TEMP/dsm-python" --without-ensurepip >"$RUNNER_TEMP/python-configure.log" 2>&1 || { tail -100 "$RUNNER_TEMP/python-configure.log"; exit 1; }
+          make -j"$(nproc)" >"$RUNNER_TEMP/python-build.log" 2>&1 || { tail -100 "$RUNNER_TEMP/python-build.log"; exit 1; }
+          make altinstall >"$RUNNER_TEMP/python-install.log" 2>&1 || { tail -100 "$RUNNER_TEMP/python-install.log"; exit 1; }
+          interpreter="$RUNNER_TEMP/dsm-python/bin/python3.8"
+          "$interpreter" -I -S -c 'import sys, ctypes, hashlib, fcntl, pwd, socket, struct, xml.etree.ElementTree; assert sys.version_info[:3] == (3, 8, 15); print(sys.version)'
+          echo "DSM_PYTHON=$interpreter" >> "$GITHUB_ENV"
       - name: Prepare official packages and DSM runtime
         run: |
           sudo apt-get update -qq
@@ -50,6 +65,7 @@ jobs:
           GIT_LFS_SKIP_SMUDGE=1 git clone -q --depth 1 --branch 2021.4 https://github.com/openvinotoolkit/openvino.git "$src/sdk"
           python -m pip install 'numpy==1.26.4' 'onnx==1.16.2' 'onnxruntime==1.20.1'
           make -j2 && make test
+          "$DSM_PYTHON" -m unittest discover -s tests -v
           docker run --rm -v "$PWD:/src" -v "$src/sdk:/sdk:ro" -v "$src/1.9.1-10928:/photos:ro" -w /src debian:12 bash -ec '
             apt-get update -qq
             apt-get install -y -qq --no-install-recommends g++ make
@@ -74,7 +90,7 @@ jobs:
           test -S "$SPCUDA_SOCKET"
           for version in $PHOTOS_VERSIONS; do
             echo "::group::Synology Photos $version"
-            python tests/package_compatibility.py "$src/$version" "$src/reference.json" "$src/dsm/usr/lib"
-            sudo python3 tests/install_integration.py "$src/$version" "$PWD/build/libspcuda.so" "$PWD/build/libspcuda_backend.so"
+            "$DSM_PYTHON" tests/package_compatibility.py "$src/$version" "$src/reference.json" "$src/dsm/usr/lib"
+            sudo "$DSM_PYTHON" tests/install_integration.py "$src/$version" "$PWD/build/libspcuda.so" "$PWD/build/libspcuda_backend.so"
             echo "::endgroup::"
           done

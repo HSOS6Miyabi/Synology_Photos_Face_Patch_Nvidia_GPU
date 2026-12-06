@@ -6,7 +6,7 @@ A native compatibility plugin and local CUDA inference service for Synology Phot
 
 - DSM 7.2 or newer on x86-64, with Synology Photos using the legacy OpenVINO Inference Engine. The installer tests the libraries and recognition models in your installed package. Compatible Photos updates can use the same patch release.
 - A working NVIDIA driver for the DSM kernel and NVIDIA Container Toolkit (Docker GPU access), and a Docker version supporting the --gpus and --pull options. The driver and container toolkit must already be installed.
-- A CUDA 12-compatible GPU and driver, sufficient VRAM, Python 3.8+ and root access.
+- A CUDA 12-compatible GPU and driver, sufficient VRAM and root access. The DSM host needs only Python 3.8 or newer (including the DSM-provided Python 3.8.15) and its standard library. The Docker image supplies its own Python and inference dependencies; no pip packages or Python upgrade are needed on DSM.
 - A backup of the Photos configuration and database.
 
 ## Installation
@@ -28,6 +28,8 @@ sudo python3 install.py check --service-user SynologyPhotos
 sudo python3 install.py install --service-user SynologyPhotos
 sudo python3 install.py status
 ```
+
+The launcher accepts either `python3` or `python`. If your DSM exposes Python 3.8.15 as `python`, use `sudo "$(command -v python)" install.py ...` in place of `sudo python3 install.py ...` throughout this guide. To select the same interpreter explicitly for the deployment script, run `sudo env SPCUDA_PYTHON="$(command -v python)" sh backend/start-worker.sh SynologyPhotos 0`.
 
 The first command pulls the matching Docker Hub image if it is missing locally, checks actual CUDA access, and starts a local inference container with the specified GPU index. It reuses the exact local image ID when already available. For source development only, specify --build to construct the image locally. Optional third and fourth arguments configure the number of cached sessions (default 6) and the CUDA allocator memory limit per session in MiB (default 512). The allocator limit does not include all CUDA runtime allocations. For GPUs with limited VRAM, reduce the cache size. The second executes the original models on the CUDA worker under the service account and compares their outputs against the original FP32 CPU engine before any package files are modified. Installation backs up original libraries and registry, preserves symlinks, permissions and the initial running/stopped state of Photos, and uses the DSM package manager to control the service. No external server receives photos or model tensors. The container has no network access.
 

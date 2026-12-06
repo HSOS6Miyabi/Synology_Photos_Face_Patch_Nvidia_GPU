@@ -4,6 +4,7 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
@@ -67,7 +68,7 @@ print(buf.value.decode())
                 env["MOCK_CUDA_FAIL"] = "1"
             else:
                 env.pop("MOCK_CUDA_FAIL", None)
-            out = subprocess.check_output(["python3", "-c", program, str(self.model), device], env=env)
+            out = subprocess.check_output([sys.executable, "-c", program, str(self.model), device], env=env)
             self.assertEqual(out.decode().strip(), expected)
 
     def test_reject_unknown(self):
