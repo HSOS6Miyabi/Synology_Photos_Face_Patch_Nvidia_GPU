@@ -12,7 +12,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: Test dispatch adapter
@@ -74,18 +74,8 @@ jobs:
         run: sudo python3 tests/install_integration.py /tmp/photos "$PWD/build/libspcuda.so" "$PWD/build/libspcuda_backend.so"
       - name: Build and exercise the deployment container
         run: |
-          docker build -t synophoto-cuda:2 backend
-          mkdir -p dist
-          docker save synophoto-cuda:2 | gzip -1 | split -b 1024m -d -a 3 - dist/synophoto-cuda-image.tar.gz.part-
-          python3 backend/image_bundle.py create dist --output dist/image-manifest.json
-          image_id=$(docker image inspect -f '{{.Id}}' synophoto-cuda:2)
-          docker image rm synophoto-cuda:2
-          if docker image inspect "$image_id" >/dev/null 2>&1; then
-            echo "Image must be absent before testing offline import" >&2; exit 1
-          fi
-          python3 backend/image_bundle.py load dist/image-manifest.json dist
-          test "$(docker image inspect -f '{{.Id}}' synophoto-cuda:2)" = "$image_id"
-          docker tag "$image_id" spcuda-release-test
+          docker build --platform linux/amd64 -t synophoto-cuda:2 backend
+          docker tag synophoto-cuda:2 spcuda-release-test
           # All CUDA user-space dependencies must resolve inside the image.
           docker run --rm --network none --entrypoint sh spcuda-release-test -ec 'f=$(find /usr/local/lib -name libonnxruntime_providers_cuda.so -print -quit); test -n "$f"; ldd "$f" > /tmp/cuda-deps; cat /tmp/cuda-deps; if grep "not found" /tmp/cuda-deps | grep -v "libcuda.so.1"; then exit 1; fi'
           sudo install -d -m 0755 -o root -g "$(id -g)" /tmp/spcuda-container
@@ -104,7 +94,46 @@ jobs:
           cat /tmp/no-gpu.log
           grep -E 'NVIDIA CUDA driver library is unavailable|NVIDIA CUDA driver initialization failed|NVIDIA CUDA device enumeration failed|NVIDIA CUDA device [0-9]+ unavailable' /tmp/no-gpu.log
           sudo python3 tests/deploy_integration.py
+      - name: Publish and verify Docker Hub worker image
+        if: github.ref == 'refs/heads/main'
+        env:
+          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+          DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="v0.4.0-alpha.${GITHUB_RUN_NUMBER}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            test "$(gh release view "$tag" --json isDraft -q .isDraft)" = true
+          fi
+          : "${DOCKER_USERNAME:?DOCKER_USERNAME is required}"
+          : "${DOCKER_PASSWORD:?DOCKER_PASSWORD is required}"
+          namespace="${DOCKER_USERNAME,,}"
+          [[ "$namespace" =~ ^[a-z0-9][a-z0-9_-]*$ ]]
+          remote="docker.io/$namespace/synophoto-cuda"
+          config=$(mktemp -d)
+          anonymous=$(mktemp -d)
+          trap 'rm -rf -- "$config" "$anonymous"' EXIT
+          printf '%s' "$DOCKER_PASSWORD" | docker --config "$config" login --username "$DOCKER_USERNAME" --password-stdin
+          docker tag synophoto-cuda:2 "$remote:$tag"
+          docker --config "$config" push "$remote:$tag" | tee /tmp/spcuda-push.log
+          digest=$(awk '/digest: sha256:/ {for (i=1;i<=NF;i++) if ($i=="digest:") print $(i+1)}' /tmp/spcuda-push.log | tail -n 1)
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          mkdir -p dist
+          python3 backend/image_bundle.py publish-manifest --reference "$remote@$digest" --output dist/image-manifest.json
+          image_id=$(docker image inspect -f '{{.Id}}' synophoto-cuda:2)
+          docker image rm "$remote:$tag" synophoto-cuda:2 spcuda-release-test
+          if docker image inspect "$image_id" >/dev/null 2>&1; then
+            docker image rm "$image_id"
+          fi
+          if docker image inspect "$image_id" >/dev/null 2>&1; then
+            echo "Image must be absent before anonymous pull verification" >&2; exit 1
+          fi
+          DOCKER_CONFIG="$anonymous" python3 backend/image_bundle.py load dist/image-manifest.json
+          DOCKER_CONFIG="$anonymous" python3 backend/image_bundle.py load dist/image-manifest.json --offline
       - name: Package
+        if: github.ref == 'refs/heads/main'
         run: |
           mkdir -p dist/stage/docs dist/stage/backend
           cp build/libspcuda.so build/libspcuda_backend.so install.py patch.py probe.py compatibility.py compatibility.json README.md STATUS.md LICENSE dist/stage/
@@ -113,14 +142,15 @@ jobs:
           cp backend/{Dockerfile,requirements.txt,worker.py,ir_onnx.py,start-worker.sh,deploy.py,image_bundle.py} dist/stage/backend/
           cp dist/image-manifest.json dist/stage/
           tar -C dist/stage -czf dist/synology-photos-cuda-x86_64.tar.gz .
-          (cd dist && sha256sum synology-photos-cuda-x86_64.tar.gz image-manifest.json synophoto-cuda-image.tar.gz.part-* > SHA256SUMS)
+          (cd dist && sha256sum synology-photos-cuda-x86_64.tar.gz image-manifest.json > SHA256SUMS)
           mkdir /tmp/release-extracted
           tar xf dist/synology-photos-cuda-x86_64.tar.gz -C /tmp/release-extracted
           cmp dist/image-manifest.json /tmp/release-extracted/image-manifest.json
-          python3 /tmp/release-extracted/backend/image_bundle.py load /tmp/release-extracted/image-manifest.json dist
+          python3 /tmp/release-extracted/backend/image_bundle.py load /tmp/release-extracted/image-manifest.json --offline
           python3 /tmp/release-extracted/backend/deploy.py --help
           python3 /tmp/release-extracted/install.py --help
       - uses: actions/upload-artifact@v4
+        if: github.ref == 'refs/heads/main'
         with:
           name: synology-photos-cuda-x86_64
           path: |
@@ -136,7 +166,7 @@ jobs:
           if gh release view "$tag" >/dev/null 2>&1; then
             test "$(gh release view "$tag" --json isDraft -q .isDraft)" = true
           else
-            gh release create "$tag" --target "$GITHUB_SHA" --draft --prerelease --title "Synology Photos CUDA $tag" --notes "Precompiled x86-64 native plugin and a checksummed, prebuilt CUDA worker image for offline installation. Download the patch archive and all image parts. Official models, DSM runtime ABI, image export/import, container replacement and recovery are tested in CI without physical GPU hardware. Physical NVIDIA GPU and DSM end-to-end testing remain pending."
+            gh release create "$tag" --target "$GITHUB_SHA" --draft --prerelease --title "Synology Photos CUDA $tag" --notes "Precompiled x86-64 native plugin and a digest-pinned CUDA worker image on Docker Hub. Download the patch archive, image-manifest.json and SHA256SUMS; the deployment script retrieves the matching image automatically. Official models, DSM runtime ABI, anonymous image pull, container replacement and recovery are tested in CI without physical GPU hardware. Physical NVIDIA GPU and DSM end-to-end testing remain pending."
           fi
-          gh release upload "$tag" --clobber dist/synology-photos-cuda-x86_64.tar.gz dist/SHA256SUMS dist/image-manifest.json dist/synophoto-cuda-image.tar.gz.part-*
+          gh release upload "$tag" --clobber dist/synology-photos-cuda-x86_64.tar.gz dist/SHA256SUMS dist/image-manifest.json
           gh release edit "$tag" --draft=false

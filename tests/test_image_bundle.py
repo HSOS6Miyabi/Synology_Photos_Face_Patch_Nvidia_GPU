@@ -71,5 +71,47 @@ class ImageBundleTest(unittest.TestCase):
                 ensure_image(self.manifest, self.directory)
 
 
+class RegistryImageTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.manifest = Path(temp.name) / "image-manifest.json"
+        self.reference = "docker.io/testuser/synophoto-cuda@sha256:" + "b" * 64
+        self.doc = dict(schema=2, image_id=IDENTITY, platform="linux/amd64", reference=self.reference)
+        self.manifest.write_text(json.dumps(self.doc))
+
+    def test_pull_exact_digest(self):
+        with patch("image_bundle.image_info", side_effect=[None, INFO]) as inspect, patch("image_bundle.subprocess.run") as pull:
+            self.assertEqual(ensure_image(self.manifest), IDENTITY)
+            pull.assert_called_once_with(["docker", "pull", "--platform", "linux/amd64", self.reference], timeout=1800, check=True)
+            self.assertEqual([call.args for call in inspect.call_args_list], [(IDENTITY,), (self.reference,)])
+
+    def test_cached_image_reused(self):
+        with patch("image_bundle.image_info", return_value=INFO), patch("image_bundle.subprocess.run") as pull:
+            self.assertEqual(ensure_image(self.manifest), IDENTITY)
+            self.assertEqual(ensure_image(self.manifest, offline=True), IDENTITY)
+            pull.assert_not_called()
+
+    def test_offline_missing_image(self):
+        with patch("image_bundle.image_info", return_value=None), patch("image_bundle.subprocess.run") as pull:
+            with self.assertRaisesRegex(RuntimeError, "not installed"):
+                ensure_image(self.manifest, offline=True)
+            pull.assert_not_called()
+
+    def test_invalid_reference(self):
+        for reference in ("docker.io/testuser/synophoto-cuda:latest", "example.org/testuser/synophoto-cuda@" + IDENTITY):
+            self.manifest.write_text(json.dumps(dict(self.doc, reference=reference)))
+            with patch("image_bundle.image_info") as inspect:
+                with self.assertRaises(ValueError):
+                    ensure_image(self.manifest)
+                inspect.assert_not_called()
+
+    def test_wrong_pulled_image(self):
+        for info in (None, dict(INFO, Id="sha256:" + "c"*64), dict(INFO, Architecture="arm64")):
+            with patch("image_bundle.image_info", side_effect=[None, info]), patch("image_bundle.subprocess.run"):
+                with self.assertRaises(ValueError):
+                    ensure_image(self.manifest)
+
+
 if __name__ == "__main__":
     unittest.main()

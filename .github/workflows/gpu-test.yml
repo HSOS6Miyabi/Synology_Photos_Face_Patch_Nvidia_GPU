@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Release tag containing the precompiled plugin and offline worker image
+        description: Release tag containing the precompiled plugin and matching worker image
         required: true
         type: string
       gpu_index:
@@ -38,7 +38,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir "$SPCUDA_TEST_DIR/release" "$SPCUDA_TEST_DIR/download"
-          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir "$SPCUDA_TEST_DIR/download" --pattern 'synology-photos-cuda-x86_64.tar.gz' --pattern 'SHA256SUMS' --pattern 'image-manifest.json' --pattern 'synophoto-cuda-image.tar.gz.part-*'
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir "$SPCUDA_TEST_DIR/download" --pattern '*'
           (cd "$SPCUDA_TEST_DIR/download" && sha256sum -c SHA256SUMS)
           tar xf "$SPCUDA_TEST_DIR/download/synology-photos-cuda-x86_64.tar.gz" -C "$SPCUDA_TEST_DIR/release"
           cmp "$SPCUDA_TEST_DIR/download/image-manifest.json" "$SPCUDA_TEST_DIR/release/image-manifest.json"

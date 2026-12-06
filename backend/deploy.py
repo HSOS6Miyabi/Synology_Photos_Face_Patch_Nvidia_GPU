@@ -302,7 +302,9 @@ def main():
     ap.add_argument("--recover", action="store_true", help="resume or roll back interrupted deployment")
     ap.add_argument("--image-dir", type=Path, default=BASE.parent,
                     help="directory containing the Release image parts")
-    ap.add_argument("--build", action="store_true", help="build the image from source (requires network)")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--offline", action="store_true", help="use only an installed image or local image archive")
+    mode.add_argument("--build", action="store_true", help="build the image from source (requires network)")
     args = ap.parse_args()
     if os.geteuid() != 0:
         ap.error("run as root")
@@ -322,7 +324,7 @@ def main():
                 docker.call("build", "-t", IMAGE, BASE, timeout=1800)
                 identity = verify_image(image_info(IMAGE))
             else:
-                identity = ensure_image(BASE.parent / MANIFEST, args.image_dir.resolve())
+                identity = ensure_image(BASE.parent / MANIFEST, args.image_dir.resolve(), offline=args.offline)
             deploy(docker, STATE, gid, args.device, args.cache, args.memory, identity)
     finally:
         os.close(lock)

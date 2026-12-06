@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
-"""Create and import a checksummed Docker image bundle."""
+"""Resolve and verify the released CUDA worker image."""
 import argparse
 import hashlib
 import json
@@ -15,6 +15,7 @@ IMAGE = "synophoto-cuda:2"
 IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}\Z")
 HASH = re.compile(r"[0-9a-f]{64}\Z")
 CHUNK_LIMIT = 1024**3
+REFERENCE = re.compile(r"docker\.io/[a-z0-9][a-z0-9_-]*/synophoto-cuda@sha256:[0-9a-f]{64}\Z")
 
 
 def image_info(image):
@@ -49,12 +50,18 @@ def hash_file(path):
 
 
 def validate_manifest(doc):
-    if not isinstance(doc, dict) or doc.get("schema") != 1 or doc.get("image_tag") != IMAGE:
+    if not isinstance(doc, dict) or doc.get("schema") not in (1, 2):
         raise ValueError("unsupported image manifest")
     if not isinstance(doc.get("image_id"), str) or not IMAGE_ID.fullmatch(doc["image_id"]):
         raise ValueError("invalid image manifest identity")
     if doc.get("platform") != "linux/amd64":
         raise ValueError("unsupported image platform")
+    if doc["schema"] == 2:
+        if not isinstance(doc.get("reference"), str) or not REFERENCE.fullmatch(doc["reference"]):
+            raise ValueError("expected digest-pinned Docker Hub worker image")
+        return doc
+    if doc.get("image_tag") != IMAGE:
+        raise ValueError("unsupported image tag")
     parts = doc.get("parts")
     if not isinstance(parts, list) or not 1 <= len(parts) <= 64:
         raise ValueError("invalid image part count")
@@ -113,13 +120,19 @@ def load_parts(paths):
                 source.wait()
 
 
-def ensure_image(manifest, directory):
+def ensure_image(manifest, directory=None, offline=False):
     doc = read_manifest(manifest)
     identity = doc["image_id"]
     local = image_info(identity)
     if local is not None:
         return verify_image(local, identity)
-    load_parts(verified_parts(doc, directory))
+    if doc["schema"] == 2:
+        if offline:
+            raise RuntimeError("required release image is not installed; import it with docker load")
+        subprocess.run(["docker", "pull", "--platform", doc["platform"], doc["reference"]],
+                       timeout=1800, check=True)
+        return verify_image(image_info(doc["reference"]), identity)
+    load_parts(verified_parts(doc, directory or manifest.parent))
     return verify_image(image_info(identity), identity)
 
 
@@ -130,15 +143,24 @@ def main():
     create.add_argument("directory", type=Path)
     create.add_argument("--image", default=IMAGE)
     create.add_argument("--output", type=Path, required=True)
+    publish = sub.add_parser("publish-manifest")
+    publish.add_argument("--image", default=IMAGE)
+    publish.add_argument("--reference", required=True)
+    publish.add_argument("--output", type=Path, required=True)
     load = sub.add_parser("load")
     load.add_argument("manifest", type=Path)
-    load.add_argument("directory", type=Path)
+    load.add_argument("directory", type=Path, nargs="?")
+    load.add_argument("--offline", action="store_true")
     args = ap.parse_args()
     if args.action == "create":
         doc = create_manifest(args.directory, args.image)
         args.output.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n")
+    elif args.action == "publish-manifest":
+        doc = validate_manifest(dict(schema=2, image_id=verify_image(image_info(args.image)),
+                                     platform="linux/amd64", reference=args.reference))
+        args.output.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n")
     else:
-        print(ensure_image(args.manifest, args.directory), flush=True)
+        print(ensure_image(args.manifest, args.directory, offline=args.offline), flush=True)
 
 
 if __name__ == "__main__":
