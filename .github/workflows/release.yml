@@ -142,8 +142,8 @@ jobs:
         if: github.ref == 'refs/heads/main'
         run: |
           mkdir -p dist/stage/docs dist/stage/backend
-          cp build/libspcuda.so build/libspcuda_backend.so build/spcuda-verify install.py patch.py probe.py compatibility.py compatibility.json README.md STATUS.md LICENSE dist/stage/
-          cp docs/cuda-plugin.md dist/stage/docs/
+          cp build/libspcuda.so build/libspcuda_backend.so build/spcuda-verify install.py patch.py probe.py compatibility.py compatibility.json README.md README.zh-CN.md STATUS.md LICENSE dist/stage/
+          cp docs/cuda-plugin.md docs/compose.yaml dist/stage/docs/
           cp THIRD_PARTY.md dist/stage/
           cp backend/{Dockerfile,requirements.txt,worker.py,ir_onnx.py,start-worker.sh,deploy.py,image_bundle.py} dist/stage/backend/
           cp dist/image-manifest.json dist/stage/
