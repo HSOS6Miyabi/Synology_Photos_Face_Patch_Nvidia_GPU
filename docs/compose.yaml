@@ -1,0 +1,38 @@
+services:
+  synophoto-cuda:
+    image: kenvix/synophoto-cuda:latest
+    container_name: synophoto-cuda
+    restart: unless-stopped
+    pull_policy: never
+    user: "0:0"
+    network_mode: none
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    cap_add: [CHOWN]
+    pids_limit: 256
+    volumes:
+      - /var/lib/synophoto-cuda/run:/var/lib/synophoto-cuda/run
+    command:
+      - --socket
+      - /var/lib/synophoto-cuda/run/worker.sock
+      - --gid
+      - "${PHOTOS_GID:?Set PHOTOS_GID in .env}"
+      - --device
+      - "0"
+      - --cache-size
+      - "6"
+      - --gpu-memory-mib
+      - "512"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
