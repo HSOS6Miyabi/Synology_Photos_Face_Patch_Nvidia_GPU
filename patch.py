@@ -136,11 +136,15 @@ class ELF:
             raise ValueError("function too short: " + name.decode())
         self.data[pos+prefix:pos+prefix+len(code)] = code
 
-    def patch_model(self):
+    def patch_model(self, engine_names):
         name, info, _, _, _ = self.symbol(IE_LOAD, False)
         if info & 15 not in (0, 2):
             raise ValueError("unsupported LoadNetwork symbol type")
-        needed = [i for i in self.tags.get(1, []) if self.string(i) == IE_LIB]
+        for symbol, entries in self.symbols.items():
+            if (symbol != IE_LOAD and symbol.startswith(b"_ZN15InferenceEngine4Core11LoadNetwork")
+                    and any(entry[2] == 0 for entry in entries)):
+                raise ValueError("model library imports another LoadNetwork overload: " + symbol.decode())
+        needed = [i for i in self.tags.get(1, []) if self.string(i) in engine_names]
         if len(needed) != 1:
             raise ValueError("missing unique original inference engine dependency")
         if 0x6ffffffe in self.tags:
@@ -153,7 +157,7 @@ class ELF:
                     break
                 addr += next_offset
         self.replace_string(name, IE_LOAD, CUDA_LOAD)
-        self.replace_string(needed[0], IE_LIB, SHIM)
+        self.replace_string(needed[0], self.string(needed[0]), SHIM)
         return bytes(self.data)
 
 
@@ -164,11 +168,11 @@ def platform_patch(data):
     return bytes(elf.data)
 
 
-def model_patch(data, legacy=False):
+def model_patch(data, legacy=False, engine_names=(IE_LIB,)):
     elf = ELF(data)
     if legacy:
         elf.return_bool(LEGACY, 1)
-    return elf.patch_model()
+    return elf.patch_model(engine_names)
 
 
 def main():

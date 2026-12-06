@@ -10,6 +10,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import install
 from compatibility import fingerprint
+from probe import models
 import json
 
 
@@ -26,9 +27,9 @@ def main():
     lib = (root / "usr/lib").resolve()
     originals = {p.name: p.read_bytes() for p in lib.iterdir()
                  if p.is_file() and not p.is_symlink()
-                 and p.name in install.ALLOWED}
+                 and install.is_patch_file(p.name)}
     links = {p.name: os.readlink(p) for p in lib.iterdir()
-             if p.is_symlink() and p.name in install.ALLOWED}
+             if p.is_symlink() and install.is_patch_file(p.name)}
     model = (lib / install.MODEL).resolve()
     # Exercise preservation of ordinary Linux extended attributes.
     os.setxattr(model, "user.spcuda_test", b"preserved")
@@ -125,18 +126,37 @@ def main():
         restored()
         print("PASS preserve intentionally stopped Photos service")
 
-        model_xml = root / "models/face/detection/openvino/PNet.xml"
+        model_xml = models(root / "models")[0]
         old = model_xml.read_bytes()
         try:
-            model_xml.write_bytes(old + b"changed")
-            with patch.object(install, "preflight") as preflight, patch.object(install, "service") as service:
-                rejects(lambda: install.install(args, root, lib, backup), ValueError)
-                preflight.assert_not_called()
+            model_xml.write_bytes(old + b"\n")
+            with patch.object(install, "preflight") as preflight, patch.object(install, "service_running", return_value=False), patch.object(install, "service"):
+                install.install(args, root, lib, backup)
+                preflight.assert_called_once()
+                install.uninstall(lib, backup)
+            assert model_xml.read_bytes() == old + b"\n"
+            assert not backup.exists()
+            restored()
+            print("PASS install and restore a package with a different model fingerprint")
+
+            with patch.object(install, "preflight", side_effect=RuntimeError("incompatible model")), patch.object(install, "service") as service:
+                rejects(lambda: install.install(args, root, lib, backup), RuntimeError)
                 service.assert_not_called()
+            assert not backup.exists()
+            restored()
+            print("PASS failed model comparison leaves package files and service untouched")
+
+            def replace_model(*args):
+                model_xml.write_bytes(old + b"\n\n")
+
+            with patch.object(install, "preflight", side_effect=replace_model), patch.object(install, "service_running", return_value=True), patch.object(install, "service"):
+                rejects(lambda: install.install(args, root, lib, backup), ValueError)
+            assert model_xml.read_bytes() == old + b"\n\n"
+            assert not backup.exists()
+            restored()
+            print("PASS refuse installation after the validated model changes")
         finally:
             model_xml.write_bytes(old)
-        assert not backup.exists()
-        print("PASS reject unverified package model before preflight")
 
 
 if __name__ == "__main__":

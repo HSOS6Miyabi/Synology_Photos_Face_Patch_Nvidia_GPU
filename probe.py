@@ -3,8 +3,12 @@
 """Run inference on the original Inference Engine C API and CUDA plugin."""
 import argparse
 import ctypes as C
+import json
 import math
+import os
 import random
+import re
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from contextlib import ExitStack
 
@@ -111,10 +115,10 @@ class API:
             config = Config(b"ENFORCE_BF16", b"NO", None) if device == "CPU" else Config()
             executable = self.alloc(stack, "exec_network", "core_load_network", core, network, device.encode(), C.byref(config))
             request = self.alloc(stack, "infer_request", "exec_network_create_infer_request", executable)
-            for name in inputs:
+            rng = random.Random(123)
+            for name in sorted(inputs):
                 with ExitStack() as buf:
                     ptr, size = self.buffer(buf, request, name)
-                    rng = random.Random(123)
                     values = (C.c_float * (size // 4)).from_address(ptr.value)
                     for i in range(size // 4):
                         values[i] = rng.uniform(-0.5, 0.5)
@@ -135,19 +139,110 @@ class API:
             return results
 
 
+def configured_models(path):
+    """Read network paths from Photos' Inference Engine configuration sections."""
+    # Older Photos packages use JSON with C++ comments. Preserve quoted strings.
+    tokens = r'"(?:[^"\\]|\\.)*"|//[^\n]*|/\*.*?\*/'
+    data = re.sub(tokens, lambda m: " " if m[0].startswith("/") else m[0],
+                  path.read_text(encoding="utf-8-sig"), flags=re.DOTALL)
+    document = json.loads(data)
+
+    def visit(value, inference=False):
+        if isinstance(value, list):
+            for item in value:
+                yield from visit(item, inference)
+        elif isinstance(value, dict):
+            for key, item in value.items():
+                if inference and key == "model" and isinstance(item, str):
+                    model = Path(item)
+                    yield model if model.suffix.lower() == ".xml" else Path(item + ".xml")
+                else:
+                    yield from visit(item, inference or key in ("ie", "openvino"))
+
+    return set(visit(document))
+
+
 def models(root):
-    required = [
-        "concept/detector/cpu_model.xml",
-        "face/detection/openvino/ONet.xml",
-        "face/detection/openvino/PNet.xml",
-        "face/detection/openvino/RNet.xml",
-        "face/feature_extraction/openvino/mobile_face_net.xml",
-    ]
-    selected = [root / name for name in required]
-    missing = [str(p) for p in selected if not p.is_file() or not p.with_suffix(".bin").is_file()]
-    if missing:
-        raise RuntimeError("missing required Photos model(s): " + ", ".join(missing))
-    return selected
+    """Discover the CPU-path OpenVINO networks that the adapter redirects."""
+    root = root.resolve(strict=True)
+    selected = []
+    detection = {"pnet", "rnet", "onet"}
+    identities = set()
+    openvino_weights = set()
+
+    def checked_file(path):
+        target = path.resolve(strict=True)
+        if root not in target.parents or not target.is_file():
+            raise ValueError("invalid Photos model file: " + str(path))
+
+    def walk_error(error):
+        raise error
+
+    for directory, directories, filenames in os.walk(root, onerror=walk_error):
+        parent = Path(directory)
+        relative = parent.relative_to(root).parts
+        # The package includes Intel GPU variants alongside its CPU networks.
+        if "gpu" in (part.lower() for part in relative):
+            directories.clear()
+            continue
+        for name in directories:
+            child = parent / name
+            if child.is_symlink() and root not in child.resolve(strict=True).parents:
+                raise ValueError("model directory points outside Photos models: " + str(child))
+        in_openvino = "openvino" in (part.lower() for part in relative)
+        for name in sorted(filenames):
+            path = parent / name
+            stem = path.stem.lower()
+            if stem == "gpu_model" or stem.endswith("_gpu"):
+                continue
+            if path.suffix == ".bin" and in_openvino:
+                openvino_weights.add(path)
+            if path.suffix.lower() != ".xml":
+                continue
+            checked_file(path)
+            required = stem in detection or stem in ("cpu_model", "mobile_face_net")
+            weights = path.with_suffix(".bin")
+            try:
+                graph = ET.parse(path).getroot()
+            except ET.ParseError as exc:
+                if required or in_openvino or weights.exists():
+                    raise ValueError("invalid Photos model XML: " + str(path)) from exc
+                continue
+            if graph.tag != "net":
+                if required:
+                    raise ValueError("expected OpenVINO network: " + str(path))
+                continue
+            if not graph.get("version") or graph.find("layers/layer") is None:
+                raise ValueError("invalid OpenVINO network: " + str(path))
+            checked_file(weights)
+            selected.append(path)
+            identities.update((stem, graph.get("name", "").lower()))
+
+    config = root / "model_conf.json"
+    if config.is_file() or config.is_symlink():
+        checked_file(config)
+        found = {p.resolve() for p in selected}
+        for name in sorted(configured_models(config)):
+            if (root / name).resolve() not in found:
+                raise ValueError("missing configured OpenVINO CPU model: " + str(name))
+
+    if not selected:
+        raise ValueError("no OpenVINO CPU models found in " + str(root))
+    missing_xml = openvino_weights - {p.with_suffix(".bin") for p in selected}
+    if missing_xml:
+        raise ValueError("missing OpenVINO network XML for " + str(min(missing_xml)))
+    if identities & detection and not detection <= identities:
+        raise ValueError("incomplete Photos face detector; missing " + ", ".join(sorted(detection - identities)))
+    # A recognized package directory must contain a corresponding CPU network
+    # even when the package also includes GPU-only or non-OpenVINO models.
+    for name, old_names in (("concept/detector", {"cpu_model"}),
+                            ("face/detection", detection),
+                            ("face/feature_extraction", {"mobile_face_net"})):
+        folder = root / name
+        if folder.is_dir() and not (old_names & identities or
+                                    any(folder.resolve() in p.resolve().parents for p in selected)):
+            raise ValueError("missing OpenVINO CPU model for " + str(folder))
+    return sorted(selected)
 
 
 def main():

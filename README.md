@@ -4,9 +4,9 @@ A native compatibility plugin and local CUDA inference service for Synology Phot
 
 ## Requirements
 
-- DSM 7.2 or newer, x86-64 and Synology Photos 1.9.1-10928. The release includes a compatibility manifest containing hashes of the original tested libraries and models. Install and check reject modified or unverified package files.
+- DSM 7.2 or newer on x86-64, with Synology Photos using the legacy OpenVINO Inference Engine. The installer tests the libraries and recognition models in your installed package. Compatible Photos updates can use the same patch release.
 - A working NVIDIA driver for the DSM kernel and NVIDIA Container Toolkit (Docker GPU access), and a Docker version supporting the --gpus and --pull options. The driver and container toolkit must already be installed.
-- A CUDA 12-compatible GPU and driver, sufficient VRAM, Python 3.8+ and root access.
+- A CUDA 12-compatible GPU and driver, sufficient VRAM and root access. The DSM host needs only Python 3.8 or newer (including the DSM-provided Python 3.8.15) and its standard library. The Docker image supplies its own Python and inference dependencies; no pip packages or Python upgrade are needed on DSM.
 - A backup of the Photos configuration and database.
 
 ## Installation
@@ -29,9 +29,17 @@ sudo python3 install.py install --service-user SynologyPhotos
 sudo python3 install.py status
 ```
 
+The launcher accepts either `python3` or `python`. If your DSM exposes Python 3.8.15 as `python`, use `sudo "$(command -v python)" install.py ...` in place of `sudo python3 install.py ...` throughout this guide. To select the same interpreter explicitly for the deployment script, run `sudo env SPCUDA_PYTHON="$(command -v python)" sh backend/start-worker.sh SynologyPhotos 0`.
+
 The first command pulls the matching Docker Hub image if it is missing locally, checks actual CUDA access, and starts a local inference container with the specified GPU index. It reuses the exact local image ID when already available. For source development only, specify --build to construct the image locally. Optional third and fourth arguments configure the number of cached sessions (default 6) and the CUDA allocator memory limit per session in MiB (default 512). The allocator limit does not include all CUDA runtime allocations. For GPUs with limited VRAM, reduce the cache size. The second executes the original models on the CUDA worker under the service account and compares their outputs against the original FP32 CPU engine before any package files are modified. Installation backs up original libraries and registry, preserves symlinks, permissions and the initial running/stopped state of Photos, and uses the DSM package manager to control the service. No external server receives photos or model tensors. The container has no network access.
 
 Use `docker logs synophoto-cuda` and `nvidia-smi` to verify actual inference activity. If the worker is temporarily unavailable, a compatible loaded model uses the original CPU engine and periodically retries the worker. Unsupported models use the original CPU engine. The worker peer must be root-owned outside CPU test mode. System logs identify CPU fallback. The deployment script retains the previous container until the replacement is ready and restores it if the replacement fails. Interrupted worker replacements are recovered automatically on the next deployment, including the case where a replacement fails before returning a container ID. To recover separately, run `sudo sh backend/start-worker.sh --recover`. The worker uses a persistent host socket directory and can be restarted without replacing the patched libraries. Model sessions are cached by content, active sessions cannot be evicted, and connections are closed after each request. Unsupported buffer layouts or inference errors are handled by the original CPU engine.
+
+## Photos updates
+
+Uninstall the patch before updating Photos. After the update, start the matching CUDA worker and run the same `check` and `install` commands. Both commands locate supported library symbols by name, discover the installed OpenVINO models and test the patched libraries in a separate process under the Photos service account.
+
+An incompatible inference interface, missing model weights or a failed numerical comparison stops installation before the installer changes any Photos files. An update that replaces the inference engine or changes its binary interface may need a new patch release.
 
 ## Offline installation
 
@@ -53,7 +61,7 @@ sudo python3 install.py uninstall
 sudo docker rm -f synophoto-cuda
 ```
 
-Uninstall before upgrading Photos. The installer verifies checksums and refuses to overwrite files modified by a package upgrade. It stores originals under /var/lib/synophoto-cuda/backup. If installation or restoration was interrupted, run `sudo python3 install.py recover` to restore the originals after verifying all recorded checksums.
+The installer verifies checksums before it restores the original files. It stores originals under /var/lib/synophoto-cuda/backup. If installation or restoration was interrupted, run `sudo python3 install.py recover` to restore the originals after verifying all recorded checksums.
 
 ## Development
 

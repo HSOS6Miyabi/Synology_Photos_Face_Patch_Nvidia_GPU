@@ -19,7 +19,8 @@ import time
 import xml.etree.ElementTree as ET
 
 from patch import ELF, IE_LOAD, CUDA_LOAD, platform_patch, model_patch
-from compatibility import verify_compatibility
+from compatibility import fingerprint, is_library_name, library_family, verify_compatibility
+from probe import models
 
 BASE = pathlib.Path(__file__).resolve().parent
 STATE = pathlib.Path("/var/lib/synophoto-cuda")
@@ -28,10 +29,11 @@ LIBRARY = "libspcuda.so"
 PLUGIN = "libspcuda_backend.so"
 PLATFORM = "libsynophoto-plugin-platform.so"
 MODEL = "libsynophoto-plugin-model.so"
-SUFFIXES = ("", ".1", ".1.0")
-ALLOWED = {LIBRARY, PLUGIN, "plugins.xml"} | {
-    base + suffix for base in (MODEL, PLATFORM) for suffix in SUFFIXES
-}
+
+
+def is_patch_file(name):
+    return (name in (LIBRARY, PLUGIN, "plugins.xml")
+            or is_library_name(name, MODEL) or is_library_name(name, PLATFORM))
 
 
 def digest(data):
@@ -116,24 +118,28 @@ def prepare(lib, plugin, shim, snapshot=None):
     if not plugin.is_file() or not shim.is_file():
         raise ValueError("CUDA plugin and compiled adapter must be regular files")
     plugin_data, shim_data = plugin.read_bytes(), shim.read_bytes()
-    engine = ELF(original(resolve(lib / "libinference_engine.so")))
+    engine_path = resolve(lib / "libinference_engine.so")
+    engine = ELF(original(engine_path))
     engine.symbol(IE_LOAD, True)
+    engine_names = {p.name.encode() for p in library_family(lib, "libinference_engine.so")
+                    if p.resolve(strict=True) == engine_path}
     ELF(shim_data).symbol(CUDA_LOAD, True)
     ELF(plugin_data).symbol(b"CreatePluginEngine", True)
     changes = {}
-    for base in (MODEL, PLATFORM):
-        for suffix in SUFFIXES:
-            path = lib / (base + suffix)
-            if not path.exists() and not path.is_symlink():
-                continue
+    platforms = library_family(lib, PLATFORM)
+    model_libs = library_family(lib, MODEL)
+    if not model_libs:
+        raise ValueError("missing Photos model library")
+    for base, paths in ((MODEL, model_libs), (PLATFORM, platforms)):
+        for path in paths:
             target = resolve(path)
+            if not is_library_name(target.name, base):
+                raise ValueError("unexpected Photos library link target: " + str(path))
             if target in changes:
                 continue
             data = original(target)
-            changes[target] = (model_patch(data, legacy=not (lib / PLATFORM).is_file())
+            changes[target] = (model_patch(data, legacy=not platforms, engine_names=engine_names)
                                if base == MODEL else platform_patch(data))
-    if resolve(lib / MODEL) not in changes:
-        raise ValueError("missing model library")
     xml = resolve(lib / "plugins.xml")
     changes[xml] = registry(original(xml), lib, lib / PLUGIN)
     for path, data in ((lib / LIBRARY, shim_data), (lib / PLUGIN, plugin_data)):
@@ -141,40 +147,71 @@ def prepare(lib, plugin, shim, snapshot=None):
             raise ValueError("existing file requires uninstall: " + str(path))
         snapshot[path] = (None, (0o755, (0, 0), {}))
         changes[path] = data
-    if any(p.name not in ALLOWED for p in changes):
+    if any(not is_patch_file(p.name) for p in changes):
         raise ValueError("unsupported package library filename")
     return changes
 
 
-def preflight(root, lib, plugin, user, shim):
+def stage_plan(path, lib, changes, snapshot):
+    """Reproduce the install plan and its library aliases in a private directory."""
+    for target, data in changes.items():
+        if target.name != "plugins.xml":
+            staged = path / target.name
+            staged.write_bytes(data)
+            staged.chmod(0o644)
+    for key, target in snapshot.items():
+        if isinstance(key, tuple) and target in changes:
+            alias = key[1]
+            if alias != target:
+                (path / alias.name).symlink_to(target.name)
+
+    xml = path / "plugins.xml"
+    xml.write_bytes(registry(snapshot[lib / "plugins.xml"][0], lib, path / PLUGIN, True))
+    xml.chmod(0o644)
+    model_dsos = sorted(path / p.name for p in changes if is_library_name(p.name, MODEL))
+    platform_dsos = sorted(path / p.name for p in changes if is_library_name(p.name, PLATFORM))
+    return xml, model_dsos, platform_dsos
+
+
+def preflight(root, lib, changes, user, snapshot):
     with tempfile.TemporaryDirectory(prefix="spcuda-check-") as temp:
         path = pathlib.Path(temp)
         path.chmod(0o755)
-        test_plugin = path / PLUGIN
-        test_plugin.write_bytes(plugin.read_bytes())
-        test_plugin.chmod(0o644)
-        test_shim = path / LIBRARY
-        test_shim.write_bytes(shim.read_bytes())
-        test_shim.chmod(0o644)
+        xml, model_dsos, platform_dsos = stage_plan(path, lib, changes, snapshot)
         script = path / "probe.py"
         shutil.copyfile(BASE / "probe.py", script)
         script.chmod(0o644)
-        xml = path / "plugins.xml"
-        xml.write_bytes(registry((lib / "plugins.xml").read_bytes(), lib, test_plugin, True))
-        xml.chmod(0o644)
-        cmd = [sys.executable, str(script), "--lib", str(lib),
-               "--xml", str(xml), "--models", str(root / "models"),
-               "--shim", str(test_shim)]
-        env = os.environ.copy()
-        env.pop("SPCUDA_TEST_CPU", None)
-        env.pop("SPCUDA_SOCKET", None)
-        env["SPCUDA_STRICT"] = "1"
-        env["LD_LIBRARY_PATH"] = str(lib)
+        verifier = path / "spcuda-verify"
+        shutil.copyfile(BASE / verifier.name, verifier)
+        verifier.chmod(0o755)
+        model_dir = root / "models"
+        sample = min(models(model_dir), key=lambda p: p.with_suffix(".bin").stat().st_size)
+
+        # Run both programs with the service account, staged libraries first and CUDA required.
+        command = ["env", "-u", "SPCUDA_TEST_CPU", "-u", "SPCUDA_SOCKET", "SPCUDA_STRICT=1",
+                   "LD_LIBRARY_PATH=" + os.pathsep.join(map(str, (path, lib)))]
         if user:
             pwd.getpwnam(user)
-            cmd = ["sudo", "-u", user, "env", "-u", "SPCUDA_TEST_CPU", "-u",
-                   "SPCUDA_SOCKET", "SPCUDA_STRICT=1", "LD_LIBRARY_PATH=" + str(lib)] + cmd
-        subprocess.run(cmd, env=env, check=True, timeout=600)
+            command = ["sudo", "-u", user, "--"] + command
+        for model in model_dsos:
+            for platform in platform_dsos or [None]:
+                arguments = [verifier, xml, sample, model, path / LIBRARY]
+                if platform is not None:
+                    arguments.append(platform)
+                subprocess.run(command + arguments, cwd=path, check=True, timeout=180)
+        subprocess.run(command + [sys.executable, "-I", script, "--lib", lib, "--xml", xml,
+                                  "--models", model_dir, "--shim", path / LIBRARY],
+                       cwd=path, check=True, timeout=600)
+
+
+def validated_plan(args, root, lib):
+    identity = verify_compatibility(root, args.compatibility)
+    snapshot = {}
+    changes = prepare(lib, args.plugin.resolve(), args.shim.resolve(), snapshot)
+    preflight(root, lib, changes, args.service_user, snapshot)
+    if (root / "usr/lib").resolve(strict=True) != lib or fingerprint(root) != identity:
+        raise ValueError("Photos libraries or models changed during compatibility testing")
+    return identity, changes, snapshot
 
 
 SYNOPKG = "/usr/syno/bin/synopkg"
@@ -311,7 +348,9 @@ def load_manifest(lib, backup):
             raise ValueError("backup belongs to a different Photos installation")
         manifest = doc["files"]
         links = doc.get("links", {})
-        if not isinstance(links, dict) or set(links) - (ALLOWED | {"libinference_engine.so"}):
+        if not isinstance(links, dict) or any(
+            not is_patch_file(name) and name != "libinference_engine.so" for name in links
+        ):
             raise ValueError("invalid manifest link table")
         for name, target in links.items():
             if not isinstance(target, str) or pathlib.Path(target).name != target:
@@ -324,7 +363,7 @@ def load_manifest(lib, backup):
                 raise ValueError("Photos inference engine changed; do not restore across updates")
     else:
         manifest = doc
-    if not isinstance(manifest, dict) or not manifest or set(manifest) - ALLOWED:
+    if not isinstance(manifest, dict) or not manifest or not all(map(is_patch_file, manifest)):
         raise ValueError("invalid backup manifest")
     if not {LIBRARY, PLUGIN, "plugins.xml"}.issubset(manifest) or not any(
         name.startswith(MODEL) for name in manifest
@@ -389,19 +428,7 @@ def save_backup(lib, backup, snapshot, changes, running=True):
 def install(args, root, lib, backup):
     if backup.exists() or backup.is_symlink():
         raise ValueError("backup already exists; use status, uninstall or recover first")
-    plugin, shim = args.plugin.resolve(), args.shim.resolve()
-    compatibility = args.compatibility.resolve(strict=True)
-    verify_compatibility(root, compatibility)
-    snapshot = {}
-    changes = prepare(lib, plugin, shim, snapshot)
-    print("ABI check passed; testing original models on CUDA", flush=True)
-    # Test the exact backend bytes from the installation plan.
-    with tempfile.TemporaryDirectory(prefix="spcuda-plan-") as temp:
-        candidate = pathlib.Path(temp) / PLUGIN
-        candidate.write_bytes(changes[lib / PLUGIN])
-        candidate_shim = pathlib.Path(temp) / LIBRARY
-        candidate_shim.write_bytes(changes[lib / LIBRARY])
-        preflight(root, lib, candidate, args.service_user, candidate_shim)
+    identity, changes, snapshot = validated_plan(args, root, lib)
     backup.parent.mkdir(parents=True, exist_ok=True)
     running = service_running()
     manifest = save_backup(lib, backup, snapshot, changes, running)
@@ -410,9 +437,10 @@ def install(args, root, lib, backup):
     try:
         service("stop")
         stopped = True
-        verify_compatibility(root, compatibility)
+        if (root / "usr/lib").resolve(strict=True) != lib or fingerprint(root) != identity:
+            raise ValueError("Photos libraries or models changed before installation")
         current = {}
-        if prepare(lib, plugin, shim, current) != changes or current != snapshot:
+        if prepare(lib, args.plugin.resolve(), args.shim.resolve(), current) != changes or current != snapshot:
             raise ValueError("Photos files or installation payload changed during preflight")
         verify(lib, manifest, "original")
         modified = True
@@ -498,10 +526,14 @@ def main():
     ap.add_argument("--backup", type=pathlib.Path, default=STATE / "backup")
     ap.add_argument("--plugin", type=pathlib.Path, default=BASE / PLUGIN)
     ap.add_argument("--shim", type=pathlib.Path, default=BASE / LIBRARY)
-    ap.add_argument("--compatibility", type=pathlib.Path, default=BASE / "compatibility.json")
+    reference = BASE / "compatibility.json"
+    ap.add_argument("--compatibility", type=pathlib.Path,
+                    default=reference if reference.is_file() else None,
+                    help="reference package fingerprint for reporting")
     ap.add_argument("--service-user", default=None, help="DSM account used by the Photos worker")
     args = ap.parse_args()
-    root = args.root.resolve(strict=True)
+    # Keep the DSM target link so that a package replacement is visible after preflight.
+    root = args.root.absolute()
     lib = (root / "usr/lib").resolve(strict=True)
     if args.backup == STATE / "backup" and not args.backup.exists() and LEGACY_BACKUP.exists():
         ap.error("previous release detected; uninstall it using its original installer before upgrading")
@@ -515,9 +547,8 @@ def main():
             args.service_user = "SynologyPhotos"
         pwd.getpwnam(args.service_user)
     if args.action == "check":
-        verify_compatibility(root, args.compatibility)
-        prepare(lib, args.plugin.resolve(), args.shim.resolve())
-        preflight(root, lib, args.plugin.resolve(), args.service_user, args.shim.resolve())
+        validated_plan(args, root, lib)
+        print("Photos libraries and models passed CUDA compatibility checks")
         return
     if args.action == "status":
         if not backup.exists():
