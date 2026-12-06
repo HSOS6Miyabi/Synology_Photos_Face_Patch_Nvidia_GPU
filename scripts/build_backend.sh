@@ -13,3 +13,6 @@ ie="$sdk/inference-engine"
   -I"$sdk/ngraph/core/include" \
   -Wl,-z,relro,-z,now -Wl,-soname,libspcuda_backend.so -Wl,-rpath,'$ORIGIN' \
   src/backend.cpp -L"$lib" -linference_engine -o build/libspcuda_backend.so
+"$cxx" -std=c++14 -O2 -pthread -Wno-deprecated-declarations -D_GLIBCXX_USE_CXX11_ABI=1 \
+  -I"$ie/include" src/verify.cpp -L"$lib" -Wl,-rpath-link,"$lib" -linference_engine -ldl \
+  -o build/spcuda-verify

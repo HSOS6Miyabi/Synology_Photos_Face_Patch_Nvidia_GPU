@@ -10,7 +10,12 @@ concurrency:
   group: release-main
   cancel-in-progress: true
 jobs:
+  compatibility:
+    uses: ./.github/workflows/package-compatibility.yml
+    permissions:
+      contents: read
   build:
+    needs: compatibility
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -66,7 +71,8 @@ jobs:
           python3 -c 'from pathlib import Path; from install import registry; lib=Path("/tmp/photos/usr/lib"); Path("/tmp/real-bridge.xml").write_bytes(registry((lib/"plugins.xml").read_bytes(), lib, Path("build/libspcuda_backend.so").resolve(), True))'
           mkdir -p /tmp/real-bridge-fixture
           cp build/libspcuda.so /tmp/real-bridge-fixture/
-          python3 patch.py model build/real-model-fixture.so /tmp/real-bridge-fixture/patched.so
+          python3 patch.py legacy-model build/real-model-fixture.so /tmp/real-bridge-fixture/patched.so
+          bash scripts/test_dsm_runtime.sh /tmp/dsm-toolchain /tmp/photos/usr/lib "$PWD/build/spcuda-verify" /tmp/real-bridge.xml /tmp/photos/models/face/detection/openvino/PNet.xml /tmp/real-bridge-fixture/patched.so /tmp/real-bridge-fixture/libspcuda.so
           bash scripts/test_dsm_runtime.sh /tmp/dsm-toolchain /tmp/photos/usr/lib "$PWD/build/real-bridge" /tmp/photos/models/face/detection/openvino/PNet.xml /tmp/real-bridge.xml /tmp/real-bridge-fixture/patched.so "$SPCUDA_SOCKET"
           python3 probe.py --lib /tmp/photos/usr/lib --xml /tmp/real-bridge.xml --models /tmp/photos/models --shim "$PWD/build/libspcuda.so"
           /tmp/worker-venv/bin/python tests/compare_models.py /tmp/photos "$PWD/build/libspcuda_backend.so" --kill-worker "$worker"
@@ -136,7 +142,7 @@ jobs:
         if: github.ref == 'refs/heads/main'
         run: |
           mkdir -p dist/stage/docs dist/stage/backend
-          cp build/libspcuda.so build/libspcuda_backend.so install.py patch.py probe.py compatibility.py compatibility.json README.md STATUS.md LICENSE dist/stage/
+          cp build/libspcuda.so build/libspcuda_backend.so build/spcuda-verify install.py patch.py probe.py compatibility.py compatibility.json README.md STATUS.md LICENSE dist/stage/
           cp docs/cuda-plugin.md dist/stage/docs/
           cp THIRD_PARTY.md dist/stage/
           cp backend/{Dockerfile,requirements.txt,worker.py,ir_onnx.py,start-worker.sh,deploy.py,image_bundle.py} dist/stage/backend/

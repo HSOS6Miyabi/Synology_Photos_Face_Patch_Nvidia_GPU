@@ -1,0 +1,73 @@
+name: Photos package compatibility
+on:
+  pull_request:
+  workflow_call:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  packages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      PHOTOS_VERSIONS: "1.7.1-10015 1.8.2-10090 1.9.0-10924 1.9.1-10928"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Prepare official packages and DSM runtime
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libsodium-dev libmsgpack-cxx-dev
+          src="$RUNNER_TEMP/compat"
+          mkdir -p "$src/dsm"
+          git clone -q https://github.com/prt1999/SynoXtract.git "$src/extractor"
+          git -C "$src/extractor" checkout -q 158aa98995282b1da809a83318e26b2fcc878e69
+          g++ -std=c++17 -O2 -DMSGPACK_NO_BOOST "$src/extractor/main.cpp" -lsodium -o "$src/synoxtract"
+          cd "$src"
+          curl -fLsS --retry 3 'https://global.download.synology.com/download/DSM/release/7.2.2/72806/DSM_DS918%2B_72806.pat' -o dsm.pat
+          echo 'ae10d0e4004bc92d93dc6de1cc46b643cb9f93c24661eda6c2e7f209e81dcd17  dsm.pat' | sha256sum -c -
+          ./synoxtract -i dsm.pat -d dsm -f hda1.tgz
+          tar xf dsm/hda1.tgz -C dsm usr/lib
+          for version in $PHOTOS_VERSIONS; do
+            curl -fLsS --retry 3 "https://global.download.synology.com/download/Package/spk/SynologyPhotos/$version/SynologyPhotos-x86_64-$version.spk" -o "$version.spk"
+          done
+          sha256sum -c <<'SUMS'
+          999f9455276008f97631b13a291a4b572279834fda60a4d3ca2dec988e784675  1.7.1-10015.spk
+          dacdd25c1f0a442b4dc1000ad4e8ea216dbdddd251bc4870c50c32ec12fa7d4f  1.8.2-10090.spk
+          65d9367fc1fe5fa144d9946fa3a21046baa440738968e10cc310b6d4367ae6bc  1.9.0-10924.spk
+          7de848e6746873b602c88a58a1465b03923fea301dff04871ccaa55017c399f3  1.9.1-10928.spk
+          SUMS
+          for version in $PHOTOS_VERSIONS; do
+            mkdir "$version"
+            ./synoxtract -i "$version.spk" -d "$version" -f package.tgz
+            tar xf "$version/package.tgz" -C "$version"
+          done
+      - name: Build one native plugin for all packages
+        run: |
+          src="$RUNNER_TEMP/compat"
+          git clone -q --depth 1 --branch 2021.4 https://github.com/openvinotoolkit/openvino.git "$src/sdk"
+          python -m pip install 'numpy==1.26.4' 'onnx==1.16.2' 'onnxruntime==1.20.1'
+          make -j2 && make test
+          bash scripts/build_backend.sh "$src/sdk" "$src/1.9.1-10928/usr/lib"
+          python compatibility.py "$src/1.9.1-10928" "$src/reference.json"
+      - name: Test the installed interfaces and models from each version
+        run: |
+          src="$RUNNER_TEMP/compat"
+          export SPCUDA_SOCKET="$src/worker.sock"
+          python backend/worker.py --cpu-test --socket "$SPCUDA_SOCKET" >"$src/worker.log" 2>&1 &
+          worker=$!
+          trap 'kill "$worker" 2>/dev/null || true; tail -100 "$src/worker.log"' EXIT
+          for i in {1..60}; do
+            if [ -S "$SPCUDA_SOCKET" ]; then break; fi
+            kill -0 "$worker"
+            sleep 1
+          done
+          test -S "$SPCUDA_SOCKET"
+          for version in $PHOTOS_VERSIONS; do
+            echo "::group::Synology Photos $version"
+            python tests/package_compatibility.py "$src/$version" "$src/reference.json" "$src/dsm/usr/lib"
+            sudo python3 tests/install_integration.py "$src/$version" "$PWD/build/libspcuda.so" "$PWD/build/libspcuda_backend.so"
+            echo "::endgroup::"
+          done

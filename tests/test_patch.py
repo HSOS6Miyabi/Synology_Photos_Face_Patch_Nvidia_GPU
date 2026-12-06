@@ -78,6 +78,49 @@ print(buf.value.decode())
         with self.assertRaises(ValueError):
             model_patch(model_patch(self.model.read_bytes()))
 
+    def test_stage_versioned_libraries_and_aliases(self):
+        # A package revision can change both the SONAME and the installed filenames.
+        engine_name = "libinference_engine.so.8"
+        engine = self.path / engine_name
+        subprocess.run(["g++", "-shared", "-fPIC", "-std=c++14",
+                        str(ROOT / "tests/mock_engine.cpp"), "-Wl,-soname," + engine_name,
+                        "-o", engine], check=True)
+        self.engine.unlink()
+        self.engine.symlink_to(engine_name)
+        versioned_model = self.model.with_name(self.model.name + ".8.2")
+        subprocess.run(["g++", "-shared", "-fPIC", "-std=c++14",
+                        str(ROOT / "tests/mock_model.cpp"), "-L" + str(self.path),
+                        "-linference_engine", "-o", versioned_model], check=True)
+        self.model.unlink()
+        self.model.symlink_to(versioned_model.name)
+        versioned_platform = self.platform.with_name(self.platform.name + ".4")
+        self.platform.rename(versioned_platform)
+        (self.path / "plugins.xml").write_bytes(
+            b'<ie><plugins><plugin name="CPU" location="cpu.so"/></plugins></ie>')
+        artifacts = self.path / "release"
+        artifacts.mkdir()
+        shim = artifacts / install.LIBRARY
+        self.shim.rename(shim)
+        plugin = artifacts / install.PLUGIN
+        subprocess.run(["gcc", "-shared", "-fPIC", "-x", "c", "-", "-o", plugin],
+                       input=b"void CreatePluginEngine(void) {}", check=True)
+        before = versioned_model.read_bytes()
+        snapshot = {}
+        changes = prepare(self.path, plugin, shim, snapshot)
+        stage = self.path / "stage"
+        stage.mkdir()
+        xml, models, platforms = install.stage_plan(stage, self.path, changes, snapshot)
+        self.assertEqual(models, [stage / versioned_model.name])
+        self.assertEqual(platforms, [stage / versioned_platform.name])
+        self.assertEqual((stage / self.model.name).resolve(), models[0])
+        self.assertEqual(versioned_model.read_bytes(), before)
+        elf = ELF(models[0].read_bytes())
+        self.assertIn(install.LIBRARY.encode(), [elf.string(i) for i in elf.tags[1]])
+        self.assertEqual(ET.parse(xml).find(".//plugin[@name='CUDA']").get("location"),
+                         str(stage / install.PLUGIN))
+        self.assertFalse(install.is_patch_file("../" + versioned_model.name))
+        self.assertFalse(install.is_patch_file(self.model.name + ".backup"))
+
     def test_registry_and_restore(self):
         xml = b'<ie><plugins><plugin name="CPU" location="cpu.so"/><plugin name="GPU" location="gpu.so"/></plugins></ie>'
         data = registry(xml, self.path, self.path / "cuda.so", True)

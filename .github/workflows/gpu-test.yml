@@ -6,6 +6,11 @@ on:
         description: Release tag containing the precompiled plugin and matching worker image
         required: true
         type: string
+      photos_version:
+        description: Synology Photos x86-64 package version to test
+        required: true
+        default: "1.9.1-10928"
+        type: string
       gpu_index:
         description: CUDA device index
         required: true
@@ -20,6 +25,7 @@ jobs:
     env:
       RELEASE_TAG: ${{ inputs.release_tag }}
       GPU_INDEX: ${{ inputs.gpu_index }}
+      PHOTOS_VERSION: ${{ inputs.photos_version }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -31,6 +37,7 @@ jobs:
         run: |
           nvidia-smi
           [[ "$GPU_INDEX" =~ ^[0-9]+$ ]]
+          [[ "$PHOTOS_VERSION" =~ ^[0-9]+(\.[0-9]+)+-[0-9]+$ ]]
       - name: Allocate test directory
         run: echo "SPCUDA_TEST_DIR=$(mktemp -d /tmp/spcuda-hw.XXXXXXXX)" >> "$GITHUB_ENV"
       - name: Download and verify the published release
@@ -45,7 +52,7 @@ jobs:
           python3 "$SPCUDA_TEST_DIR/release/backend/image_bundle.py" load "$SPCUDA_TEST_DIR/release/image-manifest.json" "$SPCUDA_TEST_DIR/download"
       - name: Extract official Photos package
         run: |
-          curl -fLsS --retry 3 https://global.download.synology.com/download/Package/spk/SynologyPhotos/1.9.1-10928/SynologyPhotos-x86_64-1.9.1-10928.spk -o "$SPCUDA_TEST_DIR/photos.spk"
+          curl -fLsS --retry 3 "https://global.download.synology.com/download/Package/spk/SynologyPhotos/$PHOTOS_VERSION/SynologyPhotos-x86_64-$PHOTOS_VERSION.spk" -o "$SPCUDA_TEST_DIR/photos.spk"
           git clone https://github.com/prt1999/SynoXtract.git "$SPCUDA_TEST_DIR/extractor"
           git -C "$SPCUDA_TEST_DIR/extractor" checkout 158aa98995282b1da809a83318e26b2fcc878e69
           sudo apt-get update -qq
@@ -54,11 +61,19 @@ jobs:
           mkdir "$SPCUDA_TEST_DIR/spk" "$SPCUDA_TEST_DIR/photos"
           "$SPCUDA_TEST_DIR/synoxtract" -i "$SPCUDA_TEST_DIR/photos.spk" -d "$SPCUDA_TEST_DIR/spk"
           tar xf "$SPCUDA_TEST_DIR/spk"/package.tgz -C "$SPCUDA_TEST_DIR/photos"
-      - name: Verify official package compatibility
+      - name: Prepare DSM libraries for runtime verification
         run: |
-          python3 "$SPCUDA_TEST_DIR/release/compatibility.py" "$SPCUDA_TEST_DIR/photos" "$SPCUDA_TEST_DIR/current-compatibility.json"
-          cmp "$SPCUDA_TEST_DIR/release/compatibility.json" "$SPCUDA_TEST_DIR/current-compatibility.json"
-          LD_LIBRARY_PATH="$SPCUDA_TEST_DIR/photos/usr/lib" python3 -c 'import ctypes,os; ctypes.CDLL(os.environ["SPCUDA_TEST_DIR"] + "/release/libspcuda_backend.so")'
+          if [[ -x "$SPCUDA_TEST_DIR/release/spcuda-verify" ]]; then
+            cd "$SPCUDA_TEST_DIR"
+            mkdir dsm
+            curl -fLsS --retry 3 'https://global.download.synology.com/download/DSM/release/7.2.2/72806/DSM_DS918%2B_72806.pat' -o dsm.pat
+            echo 'ae10d0e4004bc92d93dc6de1cc46b643cb9f93c24661eda6c2e7f209e81dcd17  dsm.pat' | sha256sum -c -
+            ./synoxtract -i dsm.pat -d dsm -f hda1.tgz
+            tar xf dsm/hda1.tgz -C dsm usr/lib
+          else
+            python3 "$SPCUDA_TEST_DIR/release/compatibility.py" "$SPCUDA_TEST_DIR/photos" "$SPCUDA_TEST_DIR/current-compatibility.json"
+            cmp "$SPCUDA_TEST_DIR/release/compatibility.json" "$SPCUDA_TEST_DIR/current-compatibility.json"
+          fi
       - name: Run CUDA model comparison
         run: |
           python3 -m venv "$SPCUDA_TEST_DIR/venv"
@@ -73,7 +88,13 @@ jobs:
           trap 'docker logs "$container" || true; docker stop "$container" || true' EXIT
           for i in $(seq 1 120); do if [ -S "$SPCUDA_SOCKET" ]; then break; fi; sleep 1; done
           test -S "$SPCUDA_SOCKET"
-          "$SPCUDA_TEST_DIR/venv"/bin/python tests/compare_models.py "$SPCUDA_TEST_DIR/photos" "$SPCUDA_TEST_DIR/release/libspcuda_backend.so"
+          if [[ -x "$SPCUDA_TEST_DIR/release/spcuda-verify" ]]; then
+            "$SPCUDA_TEST_DIR/venv"/bin/python tests/package_compatibility.py "$SPCUDA_TEST_DIR/photos" \
+              "$SPCUDA_TEST_DIR/release/compatibility.json" "$SPCUDA_TEST_DIR/dsm/usr/lib" --release "$SPCUDA_TEST_DIR/release" --cuda
+          fi
+          if [[ "$PHOTOS_VERSION" == "1.9.1-10928" || ! -x "$SPCUDA_TEST_DIR/release/spcuda-verify" ]]; then
+            "$SPCUDA_TEST_DIR/venv"/bin/python tests/compare_models.py "$SPCUDA_TEST_DIR/photos" "$SPCUDA_TEST_DIR/release/libspcuda_backend.so"
+          fi
           nvidia-smi
       - name: Remove test directory
         if: always()
