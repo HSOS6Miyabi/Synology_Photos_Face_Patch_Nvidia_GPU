@@ -240,3 +240,5 @@ sh backend/start-worker.sh SynologyPhotos 0 --gpu-mode gpu-pv
 客体必须已具备可工作的 dxgkrnl，以及位于 `/usr/lib/wsl/lib` 和 `/usr/lib/wsl/drivers` 的配套宿主驱动库。本模式向 CUDA 预检查容器和正式 worker 传入 `/dev/dxg`，并只读挂载上述库目录，不需要 NVIDIA Container Toolkit、`/dev/nvidia*`、特权容器或 `--gpus all`。CUDA/cuDNN 依赖仍由经过校验的 worker 镜像提供。默认 native 模式保持不变。GPU-PV 不适用前文原生 NVIDIA Compose 设备预留示例。更新宿主驱动或修改共享挂载后，应重建 worker 容器。
 
 从 CPU 补丁迁移前，先备份当前补丁文件和符号链接，再恢复同版本的原厂文件，之后运行新安装器的兼容性检查。仅当来源和 Photos 版本均已确认时才能使用 `.bak`，不能仅凭文件名认定它是原厂备份。
+
+DSM 若将 /tmp 挂载为 noexec，请为检查和安装指定现有卷上的可执行临时目录，例如：TMPDIR=/volume2/@tmp python3 install.py check --service-user SynologyPhotos。按实际卷号替换路径，无需修改 /tmp 的挂载限制。
