@@ -229,14 +229,14 @@ sudo "$PYTHON" install.py uninstall
 
 基于 [jinlife/Synology_Photos_Face_Patch](https://github.com/jinlife/Synology_Photos_Face_Patch)，采用 GPL-3.0-only 许可证。CUDA 镜像的第三方软件许可见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
-## Hyper-V GPU-PV / WSL driver sharing
+## Hyper-V GPU-PV / WSL 驱动共享
 
-For a DSM guest using `/dev/dxg`, select the explicit GPU-PV backend:
+DSM 使用 `/dev/dxg` 时，显式选择 GPU-PV 模式：
 
 ```sh
 sh backend/start-worker.sh SynologyPhotos 0 --gpu-mode gpu-pv
 ```
 
-The guest must already have working dxgkrnl support and matching host driver libraries at `/usr/lib/wsl/lib` and `/usr/lib/wsl/drivers`. This mode passes only `/dev/dxg` and read-only library binds to both the CUDA preflight and persistent worker. It does not require NVIDIA Container Toolkit, `/dev/nvidia*`, privileged containers, or `--gpus all`. Container CUDA/cuDNN dependencies still come from the verified worker image. Native mode remains the default. Do not use the native Compose GPU reservation example for GPU-PV. Restart/recreate the worker after host driver updates or changes to the shared library mounts.
+客体必须已具备可工作的 dxgkrnl，以及位于 `/usr/lib/wsl/lib` 和 `/usr/lib/wsl/drivers` 的配套宿主驱动库。本模式向 CUDA 预检查容器和正式 worker 传入 `/dev/dxg`，并只读挂载上述库目录，不需要 NVIDIA Container Toolkit、`/dev/nvidia*`、特权容器或 `--gpus all`。CUDA/cuDNN 依赖仍由经过校验的 worker 镜像提供。默认 native 模式保持不变。GPU-PV 不适用前文原生 NVIDIA Compose 设备预留示例。更新宿主驱动或修改共享挂载后，应重建 worker 容器。
 
-When migrating from a CPU patch, preserve the installed patched files and symlinks first, and restore the matching vendor originals before running the new installer's compatibility check. A `.bak` is usable only if its provenance and Photos version are known; do not assume any file named `.bak` is original.
+从 CPU 补丁迁移前，先备份当前补丁文件和符号链接，再恢复同版本的原厂文件，之后运行新安装器的兼容性检查。仅当来源和 Photos 版本均已确认时才能使用 `.bak`，不能仅凭文件名认定它是原厂备份。
