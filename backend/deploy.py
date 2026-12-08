@@ -232,7 +232,26 @@ def is_worker(info):
                 (config.get("Labels") or {}).get(WORKER_LABEL) == "1")
 
 
-def deploy(docker, state, gid, device, cache, memory, image, ready_timeout=120, provider="CUDA"):
+def gpu_arguments(mode):
+    if mode == "native":
+        return ["--gpus", "all"]
+    if mode != "gpu-pv":
+        raise ValueError("unknown GPU transport")
+    if not stat.S_ISCHR(os.stat("/dev/dxg").st_mode):
+        raise ValueError("GPU-PV requires /dev/dxg")
+    for path in ("/usr/lib/wsl/lib", "/usr/lib/wsl/drivers"):
+        if not Path(path).is_dir():
+            raise ValueError("GPU-PV library directory missing: " + path)
+    if not Path("/usr/lib/wsl/lib/libcuda.so.1").is_file():
+        raise ValueError("GPU-PV CUDA driver library missing")
+    return ["--device", "/dev/dxg:/dev/dxg", "--mount",
+            "type=bind,src=/usr/lib/wsl/lib,dst=/usr/lib/wsl/lib,readonly",
+            "--mount", "type=bind,src=/usr/lib/wsl/drivers,dst=/usr/lib/wsl/drivers,readonly",
+            "--env", "LD_LIBRARY_PATH=/usr/lib/wsl/lib:/usr/local/cuda/lib64"]
+
+
+def deploy(docker, state, gid, device, cache, memory, image, ready_timeout=120, provider="CUDA", gpu_mode="native"):
+    gpu = gpu_arguments(gpu_mode)
     directory = state / "run"
     recover(docker, state, provider)
     old, previous = docker.inspect(NAME), docker.inspect(PREVIOUS)
@@ -242,7 +261,7 @@ def deploy(docker, state, gid, device, cache, memory, image, ready_timeout=120, 
         raise RuntimeError("container name is already in use by another image")
     if not IMAGE_ID.fullmatch(image):
         raise ValueError("deployment requires a verified local image ID")
-    docker.call("run", "--rm", "--pull", "never", "--gpus", "all", "--network", "none",
+    docker.call("run", "--rm", "--pull", "never", *gpu, "--network", "none",
                 "--security-opt", "no-new-privileges", "--cap-drop", "ALL", image,
                 "--device", device, "--cache-size", cache,
                 "--gpu-memory-mib", memory, "--check-only")
@@ -262,7 +281,7 @@ def deploy(docker, state, gid, device, cache, memory, image, ready_timeout=120, 
         candidate = docker.call(
             "create", "--restart", "unless-stopped", "--name", NAME,
             "--label", TRANSACTION_LABEL + "=" + token, "--label", WORKER_LABEL + "=1",
-            "--pull", "never", "--gpus", "all",
+            "--pull", "never", *gpu,
             "--network", "none", "--security-opt", "no-new-privileges",
             "--cap-drop", "ALL", "--cap-add", "CHOWN", "--pids-limit", 256,
             "--log-opt", "max-size=10m", "--log-opt", "max-file=3",
@@ -300,6 +319,8 @@ def main():
     ap.add_argument("cache", type=int, nargs="?", default=6)
     ap.add_argument("memory", type=int, nargs="?", default=512)
     ap.add_argument("--recover", action="store_true", help="resume or roll back interrupted deployment")
+    ap.add_argument("--gpu-mode", choices=("native", "gpu-pv"), default="native",
+                    help="native NVIDIA Container Toolkit or Hyper-V /dev/dxg GPU-PV")
     ap.add_argument("--image-dir", type=Path, default=BASE.parent,
                     help="directory containing the Release image parts")
     mode = ap.add_mutually_exclusive_group()
@@ -325,7 +346,7 @@ def main():
                 identity = verify_image(image_info(IMAGE))
             else:
                 identity = ensure_image(BASE.parent / MANIFEST, args.image_dir.resolve(), offline=args.offline)
-            deploy(docker, STATE, gid, args.device, args.cache, args.memory, identity)
+            deploy(docker, STATE, gid, args.device, args.cache, args.memory, identity, gpu_mode=args.gpu_mode)
     finally:
         os.close(lock)
 

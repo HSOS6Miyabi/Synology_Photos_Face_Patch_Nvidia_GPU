@@ -228,3 +228,15 @@ sudo "$PYTHON" install.py uninstall
 目前的自动化推理测试使用 CPU 测试模式；真实 NVIDIA GPU 和 DSM 整体照片索引流程需要在具备相应硬件的系统上验证。可以通过手动 NVIDIA 硬件验证工作流运行指定 Release 和 Photos 版本的测试。
 
 基于 [jinlife/Synology_Photos_Face_Patch](https://github.com/jinlife/Synology_Photos_Face_Patch)，采用 GPL-3.0-only 许可证。CUDA 镜像的第三方软件许可见 [THIRD_PARTY.md](THIRD_PARTY.md)。
+
+## Hyper-V GPU-PV / WSL driver sharing
+
+For a DSM guest using `/dev/dxg`, select the explicit GPU-PV backend:
+
+```sh
+sh backend/start-worker.sh SynologyPhotos 0 --gpu-mode gpu-pv
+```
+
+The guest must already have working dxgkrnl support and matching host driver libraries at `/usr/lib/wsl/lib` and `/usr/lib/wsl/drivers`. This mode passes only `/dev/dxg` and read-only library binds to both the CUDA preflight and persistent worker. It does not require NVIDIA Container Toolkit, `/dev/nvidia*`, privileged containers, or `--gpus all`. Container CUDA/cuDNN dependencies still come from the verified worker image. Native mode remains the default. Do not use the native Compose GPU reservation example for GPU-PV. Restart/recreate the worker after host driver updates or changes to the shared library mounts.
+
+When migrating from a CPU patch, preserve the installed patched files and symlinks first, and restore the matching vendor originals before running the new installer's compatibility check. A `.bak` is usable only if its provenance and Photos version are known; do not assume any file named `.bak` is original.

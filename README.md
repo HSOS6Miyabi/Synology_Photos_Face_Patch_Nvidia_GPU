@@ -193,3 +193,15 @@ See [technical design and validation](docs/cuda-plugin.md). The release workflow
 Based on [jinlife/Synology_Photos_Face_Patch](https://github.com/jinlife/Synology_Photos_Face_Patch). GPL-3.0-only.
 
 See [third-party software notices](THIRD_PARTY.md) for the terms applicable to the bundled CUDA image.
+
+## Hyper-V GPU-PV / WSL driver sharing
+
+For a DSM guest using `/dev/dxg`, select the explicit GPU-PV backend:
+
+```sh
+sh backend/start-worker.sh SynologyPhotos 0 --gpu-mode gpu-pv
+```
+
+The guest must already have working dxgkrnl support and matching host driver libraries at `/usr/lib/wsl/lib` and `/usr/lib/wsl/drivers`. This mode passes only `/dev/dxg` and read-only library binds to both the CUDA preflight and persistent worker. It does not require NVIDIA Container Toolkit, `/dev/nvidia*`, privileged containers, or `--gpus all`. Container CUDA/cuDNN dependencies still come from the verified worker image. Native mode remains the default. Do not use the native Compose GPU reservation example for GPU-PV. Restart/recreate the worker after host driver updates or changes to the shared library mounts.
+
+When migrating from a CPU patch, preserve the installed patched files and symlinks first, and restore the matching vendor originals before running the new installer's compatibility check. A `.bak` is usable only if its provenance and Photos version are known; do not assume any file named `.bak` is original.
