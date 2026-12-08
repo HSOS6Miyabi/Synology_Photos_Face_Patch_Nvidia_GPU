@@ -176,6 +176,8 @@ def stage_plan(path, lib, changes, snapshot):
 def preflight(root, lib, changes, user, snapshot):
     with tempfile.TemporaryDirectory(prefix="spcuda-check-") as temp:
         path = pathlib.Path(temp)
+        if os.statvfs(path).f_flag & getattr(os, "ST_NOEXEC", 8):
+            raise ValueError("Preflight requires an executable temporary filesystem; set TMPDIR to an executable shared temporary directory, for example /volume1/@tmp")
         path.chmod(0o755)
         xml, model_dsos, platform_dsos = stage_plan(path, lib, changes, snapshot)
         script = path / "probe.py"

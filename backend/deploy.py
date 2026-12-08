@@ -93,6 +93,9 @@ def safe_directory(path, mode):
 
 def setup_state(state, gid=None):
     safe_directory(state, 0o755)
+    # A restrictive administrator umask must not prevent the Photos account
+    # traversing to run/worker.sock. Journals and locks remain private files.
+    state.chmod(0o755)
     lock = os.open(state / "deployment.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         info = os.fstat(lock)
